@@ -7,7 +7,10 @@ from __future__ import annotations
 import hashlib
 import io
 import re
+import struct
+import time
 import zipfile
+import zlib
 from dataclasses import dataclass, field
 
 from . import dotnet, families, layers, pe
@@ -15,6 +18,8 @@ from .scripts import behaviours, extract, unwrap
 
 MAX_STAGES = 200
 MAX_DEPTH = 16
+MAX_TOTAL = 1024 * 1024 * 1024        # bytes held across every stage of one sample
+TIMEOUT = 300.0                        # seconds per sample; checked between stages and blobs
 ZIP_PASSWORDS = [b"infected", b"1234", b"123", b"12345", b"123456", b"password", b"2024", b"2025", b"2026", b"pass"]
 STAGE_URL = re.compile(r"(?i)(discordapp\.(?:com|net)/attachments|githubusercontent\.com|pastebin\.com/raw|"
                        r"paste\.ee/[rd]/|rentry\.(?:co|org)/[^/]+/raw|transfer\.sh|catbox\.moe|dropbox|"
@@ -40,6 +45,7 @@ class Stage:
     behaviours: list[tuple[str, str, str]] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
     duplicate_of: str | None = None
+    limits: list[str] = field(default_factory=list)     # root only: analysis limits that were hit
 
     @property
     def sha256(self) -> str:
@@ -52,28 +58,61 @@ class Stage:
 
 
 class Tracer:
-    def __init__(self):
+    """One sample's analysis. Hostile input is bounded three ways: depth and stage count, total bytes held,
+    and wall-clock time. A limit that is hit is noted on the stage and listed in `limits_hit`, so a report
+    never presents a cut-short analysis as complete."""
+
+    def __init__(self, timeout: float = TIMEOUT, max_total: int = MAX_TOTAL):
         self.seen: dict[str, Stage] = {}
         self.count = 0
+        self.total = 0
+        self.max_total = max_total
+        self.deadline = time.monotonic() + timeout
+        self.limits_hit: list[str] = []
+        self.errors: list[str] = []
+
+    def _limit(self, stage: Stage, what: str) -> None:
+        stage.notes.append(f"not opened: {what}")
+        if what not in self.limits_hit:
+            self.limits_hit.append(what)
 
     def trace(self, data: bytes, name: str, how: list[str] | None = None, origin: str = "input", depth: int = 0,
               kind: str | None = None) -> Stage:
         stage = Stage(name, kind or layers.sniff(data), data, how or [], origin)
+        if depth == 0:
+            stage.limits = self.limits_hit                 # the same list: limits hit further down show up here
         digest = stage.sha256
         if digest in self.seen:
             stage.duplicate_of = self.seen[digest].name
             return stage
         self.seen[digest] = stage
         self.count += 1
+        self.total += len(data)
         if depth >= MAX_DEPTH or self.count >= MAX_STAGES:
-            stage.notes.append("not opened: the chain is deeper than the tool follows")
+            self._limit(stage, "the chain is deeper than the tool follows")
+            return stage
+        if self.total > self.max_total:
+            self._limit(stage, f"the stages already hold more than {self.max_total // 2**20} MB")
+            return stage
+        if time.monotonic() >= self.deadline:
+            self._limit(stage, "the time limit for this sample was reached")
             return stage
         handler = {"pe": self._pe, "zip": self._zip, "script": self._script, "text": self._script,
                    "resources": self._resources}.get(stage.kind)
-        blobs = handler(stage) if handler else []
+        try:
+            blobs = handler(stage) if handler else []
+        except Exception as e:  # noqa: BLE001 - one hostile stage must not end the whole analysis
+            blobs = []
+            stage.notes.append(f"could not be opened: internal error {type(e).__name__}: {e}")
+            self.errors.append(f"{name}: {type(e).__name__}: {e}")
         if stage.kind in ("rar", "7z"):
             stage.notes.append(f"{stage.kind.upper()} archive: extract it (7-Zip) and run unmask on the files inside")
         for where, blob, *before in blobs:
+            if time.monotonic() >= self.deadline:
+                stage.notes.append("stopped early: the time limit for this sample was reached")
+                if "the time limit for this sample was reached" not in self.limits_hit:
+                    self.limits_hit.append("the time limit for this sample was reached")
+                break
             found = layers.find(blob)
             if found is None:
                 continue
@@ -101,6 +140,9 @@ class Tracer:
             if asm:
                 stage.detail = f".NET {what}, assembly \"{asm.name}\"" + (f", entry {asm.entry}" if asm.entry else "")
                 stage.config = families.extract(asm)
+                if asm.skipped:
+                    stage.notes.append(f"{asm.skipped} .NET resource(s) or array(s) not read: their tables claim "
+                                       "more bytes than the file holds (forged)")
                 blobs += [(b.origin, b.data) for b in asm.resources]
                 blobs += [(b.origin, b.data) for b in asm.arrays]
                 long = [s for s in asm.user_strings if len(s) >= 200]
@@ -123,6 +165,9 @@ class Tracer:
             stage.urls = [u for u in stage.iocs.get("urls", []) if STAGE_URL.search(u)]
             if b"AutoIt" in stage.data[:0x100000] or b"AU3!EA06" in stage.data:
                 stage.notes.append("AutoIt-compiled: decompile the script (e.g. with AutoIt-Ripper) and run unmask on it")
+        if p.resources_skipped:
+            stage.notes.append(f"{p.resources_skipped} resource(s) not read: the resource table claims more bytes "
+                               "than the file holds (forged)")
         if p.overlay and len(p.overlay) >= 64:
             blobs.append((f"overlay ({len(p.overlay):,} bytes after the last section)", p.overlay))
         for off in _embedded_pe(stage.data):
@@ -138,11 +183,18 @@ class Tracer:
             return out
         names = [i for i in z.infolist() if not i.is_dir()]
         stage.detail = f"ZIP, {len(names)} file(s)"
+        if len(names) > 200:
+            stage.notes.append(f"only the first 200 of {len(names):,} files were opened")
         password = None
+        room = self.max_total - self.total            # members are read into memory, never written to disk
         for info in names[:200]:
             if info.file_size > layers.MAX_OUTPUT:
                 stage.notes.append(f"{info.filename}: too large to open")
                 continue
+            if info.file_size > room:
+                self._limit(stage, f"{info.filename}: the stages already hold more than "
+                                   f"{self.max_total // 2**20} MB")
+                break
             try:
                 data = z.read(info, pwd=password)
             except RuntimeError:                       # encrypted
@@ -153,21 +205,23 @@ class Tracer:
                         password = pw
                         stage.notes.append(f"password-protected; the password is \"{pw.decode()}\"")
                         break
-                    except (RuntimeError, zipfile.BadZipFile, ValueError):
+                    except (RuntimeError, zipfile.BadZipFile, ValueError, EOFError, OSError, zlib.error):
                         continue
                 if data is None:
                     stage.notes.append(f"{info.filename}: encrypted with an unknown password")
                     continue
-            except (zipfile.BadZipFile, NotImplementedError, ValueError, EOFError) as e:
+            except (zipfile.BadZipFile, NotImplementedError, ValueError, EOFError, OSError, zlib.error) as e:
                 stage.notes.append(f"{info.filename}: {e}")
                 continue
+            room -= len(data)
             out.append((info.filename, data))
         return out
 
     def _resources(self, stage: Stage) -> list[tuple[str, bytes]]:
         try:
             entries = dotnet.read_resources(stage.data)
-        except (dotnet.DotNetError, IndexError, ValueError):
+        except (dotnet.DotNetError, IndexError, ValueError, struct.error) as e:
+            stage.notes.append(f"damaged .resources file: {e}")
             return []
         stage.detail = f".NET resources, {len(entries)} entries"
         return [(f"resource entry {k}", v) for k, v in entries]

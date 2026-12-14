@@ -1,16 +1,21 @@
 """unmask: follow a malware delivery chain to the RAT at its end and extract who controls it.
-Exit codes: 0 no RAT configuration found · 1 configuration found · 2 could not run."""
+Exit codes: 0 no RAT configuration found · 1 configuration found · 2 could not run (or a file could not be
+analysed and no configuration was found in the others)."""
 
 from __future__ import annotations
 
 import argparse
+import ipaddress
+import json
 import os
+import stat
 import sys
 import time
+import uuid
 from pathlib import Path
 
-from . import __version__, providers, report
-from .trace import Tracer
+from . import __version__, providers, report, stix
+from .trace import TIMEOUT, Tracer
 
 MAX_INPUT = 200 * 1024 * 1024
 
@@ -26,22 +31,59 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--iocs", metavar="FILE", help="write C2s, next-stage URLs and hashes, one per line")
     ap.add_argument("--yara", metavar="FILE", help="write a YARA rule for every configuration found")
     ap.add_argument("--dump", metavar="DIR", help="save every extracted stage (as .bin) for further analysis")
+    ap.add_argument("--stix", metavar="FILE", help="write a STIX 2.1 bundle (malware, indicators, relationships)")
     ap.add_argument("--lookup", action="store_true",
                     help="look up the abuse contact of each C2 in the public RDAP registries (asks the registry, "
                          "never the C2)")
+    ap.add_argument("--timeout", type=float, default=TIMEOUT, metavar="SECONDS",
+                    help=f"stop opening new stages of a sample after this long (default {TIMEOUT:.0f})")
+    ap.add_argument("--show-secrets", action="store_true",
+                    help="print Telegram bot tokens in full (by default only the bot ID is shown)")
     ap.add_argument("--no-color", action="store_true")
     ap.add_argument("-V", "--version", action="version", version=f"%(prog)s {__version__}")
     return ap
 
 
 def _files(paths: list[Path]) -> list[Path]:
+    """The files to analyse. Inside a folder, links are skipped (a link in a samples folder could point
+    anywhere on the analyst's machine) and only regular files are read."""
     out = []
     for p in paths:
         if p.is_dir():
-            out += sorted(f for f in p.rglob("*") if f.is_file())
+            for f in sorted(p.rglob("*")):
+                if f.is_symlink():
+                    print(f"unmask: {f}: a link, skipped (name the target itself to analyse it)", file=sys.stderr)
+                elif f.is_file():
+                    out.append(f)
         else:
             out.append(p)
     return out
+
+
+def _read(path: Path) -> bytes | None:
+    """The file's bytes, or None (with the reason on stderr): never a device, FIFO or oversized file."""
+    try:
+        st = path.stat()
+        if not stat.S_ISREG(st.st_mode):
+            print(f"unmask: {path}: not a regular file, skipped", file=sys.stderr)
+            return None
+        if st.st_size > MAX_INPUT:
+            print(f"unmask: {path}: larger than {MAX_INPUT // 2**20} MB, skipped", file=sys.stderr)
+            return None
+        with open(path, "rb") as f:
+            return f.read(MAX_INPUT + 1)[:MAX_INPUT]          # the size can change between stat and read
+    except OSError as e:
+        print(f"unmask: {path}: {e.strerror or e}", file=sys.stderr)
+        return None
+
+
+def _lookup_target(host: str) -> bool:
+    """RDAP only for public addresses and names: a private or documentation address has no registry."""
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return True
+    return ip.is_global
 
 
 def _console_utf8() -> None:
@@ -67,43 +109,57 @@ def main(argv: list[str] | None = None) -> int:
     if not files:
         print("unmask: no files to analyse", file=sys.stderr)
         return 2
-    found_any, iocs, rules, chunks = False, [], [], []
+    secrets = args.show_secrets
+    found_any, failed, iocs, rules, chunks, bundles = False, False, [], [], [], []
     for path in files:
-        try:
-            if path.stat().st_size > MAX_INPUT:
-                print(f"unmask: {path}: larger than {MAX_INPUT // 2**20} MB, skipped", file=sys.stderr)
-                continue
-            data = path.read_bytes()
-        except OSError as e:
-            print(f"unmask: {path}: {e.strerror or e}", file=sys.stderr)
-            return 2
+        data = _read(path)
+        if data is None:
+            failed = True
+            continue
         started = time.time()
-        root = Tracer().trace(data, path.name)
+        tracer = Tracer(timeout=args.timeout)
+        try:
+            root = tracer.trace(data, path.name)
+        except Exception as e:  # noqa: BLE001 - report the file and go on with the others
+            print(f"unmask: {path}: internal error {type(e).__name__}: {e}", file=sys.stderr)
+            failed = True
+            continue
+        for err in tracer.errors:
+            print(f"unmask: {path}: {report.oneline(err)}", file=sys.stderr)
         elapsed = time.time() - started
         lookup = {}
         if args.lookup:
             for host, _, _ in report.c2_list(root):
-                contact = providers.rdap_abuse(host)
+                contact = providers.rdap_abuse(host) if _lookup_target(host) else None
                 if contact:
                     lookup[host] = contact
         found_any |= any(s.config for s in report.stages(root))
         if args.json:
-            chunks.append(report.to_json(root, elapsed, lookup))
+            chunks.append(report.to_json(root, elapsed, lookup, secrets, args.timeout))
         else:
-            print(report.render(root, elapsed, color, lookup))
+            print(report.render(root, elapsed, color, lookup, secrets))
             if len(files) > 1:
                 print()
-        iocs.append(report.ioc_list(root))
-        rules.append(report.yara_rules(root))
+        iocs.append(report.ioc_list(root, secrets))
+        rules.append(report.yara_rules(root, secrets))
+        bundles.append(stix.bundle(root))
         if args.dump:
             out = Path(args.dump)
             out.mkdir(parents=True, exist_ok=True)
             for i, s in enumerate(report.stages(root)):
+                # the name is built from the hash and our own kind label, never from the sample: no traversal
                 (out / f"{i + 1:02d}_{s.sha256[:16]}_{s.kind}.bin").write_bytes(s.data)
-    if args.json:
+    if args.json and chunks:
         print(chunks[0] if len(chunks) == 1 else "[\n" + ",\n".join(chunks) + "\n]")
     if args.iocs:
         Path(args.iocs).write_text("\n".join(iocs), encoding="utf-8")
     if args.yara:
         Path(args.yara).write_text("\n".join(r for r in rules if r), encoding="utf-8")
-    return 1 if found_any else 0
+    if args.stix:
+        merged = {"type": "bundle", "id": f"bundle--{uuid.uuid4()}",
+                  "objects": list({o["id"]: o for b in bundles for o in b["objects"]}.values())}
+        text = json.dumps(merged, indent=2)
+        Path(args.stix).write_text(text if secrets else report.redact(text), encoding="utf-8")
+    if found_any:
+        return 1
+    return 2 if failed else 0

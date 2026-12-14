@@ -31,6 +31,8 @@ $ unmask FpsBooster_v2.1.zip
             from overlay  ·  reversed base64  →  gzip
 
  ✖ XWorm 5.6 configuration  ·  stage ⑥, class Stub.Settings
+   confidence: confirmed  (verified cryptographically or by an exact structure that cannot occur by chance)
+   evidence  [confirmed] xworm.aes-md5-mutex: 11 of 11 encrypted values decrypt with AES-256-ECB under MD5("q8R2vT6yN4kP1mXw") to valid padding and printable text
    decrypted with AES-256-ECB, key = MD5(mutex "q8R2vT6yN4kP1mXw") as XWorm derives it
    C2                               kira-lab-c2.duckdns.org:7000  Duck DNS · dynamic DNS
    Encryption key                   <123456789>
@@ -39,7 +41,7 @@ $ unmask FpsBooster_v2.1.zip
    Install folder                   %AppData%
    Installed as                     XClient.exe
    USB spreader name                USB.exe
-   Telegram bot token               7310452291:AAH…
+   Telegram bot token               7310452291:<redacted>
    Telegram chat ID                 5207741936
 
  TAKE IT DOWN  ·  report these and the attacker loses every victim at once
@@ -79,6 +81,28 @@ found among the plain-text values by trying each as the key, and every decrypted
 recognised by its shape (a host, a port, `<digits>` for the key, `<letters>` for the separator, a
 `%folder%`, a `.exe`), so the result is the same as for a clean build.
 
+## How sure is it
+
+Every configuration carries a **confidence** level and the **evidence** behind it: a rule id, what was
+seen, where, why it matters and how strong it is. The levels, strongest first:
+
+| Level | Meaning | Where unmask uses it |
+|---|---|---|
+| `confirmed` | verified cryptographically | XWorm: several values decrypt under the mutex-derived key to valid padding and text. AsyncRAT / DcRat / VenomRAT: a 256-bit HMAC passes. The builder's own DcRat / VenomRAT salt names the fork |
+| `high` | several specific, independent indicators agree | njRAT with the builder's own field names, a separator and a C2; an AsyncRAT `Settings` class whose values stay sealed; a fork named by its decrypted certificate or version |
+| `suspicious` | fits the family, could be copied or coincidental | njRAT whose field names were renamed (a separator, a version, a host and a port together) |
+| `weak` | a generic keyword or API reference | every script / API "behaviour" (`Invoke-Expression`, `VirtualAlloc`, `Assembly.Load`…): legitimate software has them too |
+| `informational` | context, not an indicator | version strings, renamed-field notes |
+
+The overall **assessment** (`malicious`, `suspicious`, `inconclusive`, `no RAT configuration found`) rests
+only on configurations: `malicious` needs a `confirmed` or `high` one. Keywords never make a file
+malicious, and no configuration never makes it safe. Field *values* are what the sample stores; when the
+builder's field names were obfuscated, the *labels* are assigned by shape and are a best guess.
+
+MITRE ATT&CK techniques are listed in two kinds, kept apart: **from the configuration** (only an njRAT
+builder flag that is switched on: Run key / Startup folder → T1547.001, USB spreading → T1091, scheduled
+task → T1053.005) and **weak** keyword matches in scripts, which are shown as such.
+
 ## Taking it down
 
 For every C2, `unmask` says who runs the infrastructure and where to report it: dynamic DNS
@@ -99,11 +123,70 @@ unmask suspicious/                         # every file in a folder
 unmask sample.exe --json                   # machine-readable
 unmask sample.exe --iocs iocs.txt          # C2s, next-stage URLs and stage hashes, one per line
 unmask sample.exe --yara rules.yar         # a YARA rule per configuration, from the strings as stored
+unmask sample.exe --stix bundle.json      # STIX 2.1: malware, indicators, relationships
 unmask sample.exe --dump stages/           # save every extracted stage for further analysis
 unmask sample.exe --lookup                 # abuse contacts from RDAP
+unmask sample.exe --timeout 60             # stop opening new stages after 60 s (default 300)
+unmask sample.exe --show-secrets           # print Telegram bot tokens in full (redacted by default)
 ```
 
-Exit codes: `0` no RAT configuration found, `1` configuration found, `2` could not run.
+Exit codes: `0` no RAT configuration found, `1` configuration found, `2` could not run, or a file could not
+be read and no configuration was found in the others. One unreadable or broken file no longer stops the
+rest of a batch.
+
+### Output formats
+
+* **JSON** (`--json`, `schema_version: 2`): every schema 1 field is unchanged; new keys are only added.
+  `case` (a unique id, UTC time, tool version, the input's SHA-256 and size, the limits used and any that
+  were hit), `assessment` (verdict, confidence, basis, limitations), `parent_sha256` on every stage, and per
+  configuration `confidence`, `evidence` and `techniques`; every script behaviour has `"strength": "weak"`.
+* **IOC list** (`--iocs`): C2 endpoints and hosts, next-stage URLs, mutexes, Telegram bot IDs and the
+  SHA-256 of every stage.
+* **YARA** (`--yara`): one rule per configuration from the values as stored (UTF-16), escaped so a value
+  cannot break the rule.
+* **STIX 2.1** (`--stix`): a subset, not the whole standard: `malware`, `indicator` (domain, IPv4/IPv6, URL
+  and file SHA-256 patterns) and `indicates` relationships. Private, loopback and documentation addresses
+  are left out: shared as indicators they would make others block their own networks. Ids are UUIDv5 of
+  the content, so the same sample gives the same ids (STIX recommends v4 for these objects; v5 is a
+  deliberate choice for deduplication). unmask's confidence word is kept as `x_unmask_confidence`, not
+  turned into a number.
+
+Telegram bot tokens are credentials for someone else's account: every output shows the bot ID (what
+Telegram's abuse desk needs) and `<redacted>` for the secret, unless `--show-secrets` is given.
+
+## Safety and limits
+
+* **Static only.** Nothing from a sample is ever run, imported or loaded. Next stages on a server are
+  reported, never fetched. No connection is made to any host a sample names.
+* **Network:** only `--lookup`, and only to the public RDAP service (`rdap.org` and the registry it
+  redirects to), for public addresses and names; private and documentation addresses are not looked up.
+* **Archives are never extracted to disk.** ZIP members are read into memory; a name like
+  `../../x` or `C:\x` is only a label. `--dump` names files from their hash, never from the sample.
+  In a folder given on the command line, links are skipped and only regular files are read.
+* **Bounded work** for every sample:
+
+  | Limit | Value |
+  |---|---|
+  | input file | 200 MB |
+  | one decoded or decompressed blob | 64 MB (a bigger gzip / zlib / deflate stream is treated as a bomb and dropped) |
+  | everything held for one sample | 1 GB |
+  | stages / depth | 200 / 16 |
+  | blobs examined per search | 256 |
+  | ZIP members opened | 200 |
+  | time | `--timeout`, 300 s; checked between stages (one PBKDF2 or decode step is not interrupted) |
+
+  A limit that is hit is noted on the stage, printed as `limit … the analysis above is incomplete`, and
+  listed in the JSON `case.limits_hit`. Resource tables (PE, .NET manifest resources, static arrays,
+  `.resources` entries) never yield more bytes than the file holds, whatever their counts say: an entry
+  named twice is read once, and an entry past that bound is skipped (not the ones after it) and noted
+  on the stage as a forged table.
+  There is no compression-*ratio* limit on purpose: malware is often padded with hundreds of MB of zeros,
+  so the absolute size limit is what keeps memory bounded.
+* **Terminal safety.** Names and values from a sample are printed with control characters and bidi
+  overrides escaped (`\x1b`, `\u202e`), so a sample cannot move the cursor, hide a line, rename the
+  terminal or reverse a file name; the same applies to every line of the IOC list.
+
+## Taking it down
 
 ```
 pip install git+https://github.com/njuj/unmask
@@ -116,6 +199,21 @@ or just `python -m unmask` from a clone. Python 3.10+, no dependencies.
 Analyse real samples in a virtual machine or a dedicated analysis box. Your antivirus will (rightly)
 quarantine them as soon as they touch disk. `unmask` only reads bytes, but the files it reads are
 live malware.
+
+## Code map
+
+| Module | Does |
+|---|---|
+| `cli.py` | arguments, choosing and reading input files, writing the outputs |
+| `trace.py` | the chain: opens each stage (PE, ZIP, `.resources`, script), hands its blobs to `layers`, enforces the limits |
+| `layers.py` | finds the next stage inside a blob: Base64, hex, byte lists, gzip / zlib / deflate, XOR, AES key hunt |
+| `pe.py`, `dotnet.py` | bounds-checked PE and ECMA-335 readers (tables, heaps, static constructors, resources) |
+| `families.py` | the njRAT, XWorm and AsyncRAT-family extractors, their evidence and confidence |
+| `report.py` | text report, assessment, JSON, IOC list, YARA; escaping and redaction of sample text |
+| `stix.py` | the STIX 2.1 bundle |
+| `providers.py` | who runs a host and where to report it; the RDAP abuse lookup |
+| `aes.py` | AES in pure Python (decrypt only what the sample's own scheme needs) |
+| `scripts/` | the vendored [unwrap](https://github.com/njuj/unwrap) script deobfuscator |
 
 ## Tests
 
@@ -131,6 +229,13 @@ search, whole chains (bait → resources → XOR → njRAT, overlay → reversed
 chains, Base64 text holding a ZIP, AES-sealed payloads), the command line, YARA rules checked against the
 bytes they describe, and **600 randomly damaged samples**, which caught a forged metadata row count that
 would have hung the parser (a trick malware uses against analysis tools).
+
+`tests/test_hardening.py` covers hostile input and the 0.3.0 additions with synthetic fixtures only:
+gzip / zlib bombs, truncated and forged `.resources` files, PE and .NET resource tables that point many
+entries at one blob, ZIPs nested 30 deep, path-traversal member names with `--dump`, links and FIFOs in the
+input, the time and memory limits, terminal escapes and newlines in names, YARA escaping, token redaction,
+benign classes and text full of scary words (which must not give a family), the confidence and evidence of
+every sample, the JSON schema 1 fields, the STIX bundle, and malformed RDAP answers (no network).
 
 Loader-shaped script fixtures are deliberately not kept here: antivirus engines quarantine them, and a
 test suite should not ship a working loader. Script peeling is covered by unwrap's own tests.

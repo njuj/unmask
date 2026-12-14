@@ -95,19 +95,29 @@ def rdap_abuse(target: str, timeout: float = 10) -> str | None:
     req = urllib.request.Request(url, headers={"Accept": "application/rdap+json", "User-Agent": "unmask"})
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r:
-            data = json.load(r)
+            data = json.loads(r.read(2 * 1024 * 1024))        # an RDAP answer is a few KB: never read without bound
+        if not isinstance(data, dict):
+            return None
     except (OSError, ValueError):
         return None
     return _abuse_email(data.get("entities", []))
 
 
-def _abuse_email(entities: list) -> str | None:
+def _abuse_email(entities, depth: int = 0) -> str | None:
+    """The first abuse e-mail in an RDAP entity tree. The answer is outside data: wrong types and deep
+    nesting give None, never an exception."""
+    if depth > 8 or not isinstance(entities, list):
+        return None
     for e in entities:
+        if not isinstance(e, dict):
+            continue
         if "abuse" in (e.get("roles") or []):
-            for item in (e.get("vcardArray") or [None, []])[1]:
-                if item and item[0] == "email":
+            vcard = e.get("vcardArray")
+            items = vcard[1] if isinstance(vcard, list) and len(vcard) > 1 and isinstance(vcard[1], list) else []
+            for item in items:
+                if isinstance(item, list) and len(item) > 3 and item[0] == "email" and isinstance(item[3], str):
                     return item[3]
-        found = _abuse_email(e.get("entities", []))
+        found = _abuse_email(e.get("entities", []), depth + 1)
         if found:
             return found
     return None
