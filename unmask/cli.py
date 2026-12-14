@@ -71,7 +71,8 @@ def _read(path: Path) -> bytes | None:
             print(f"unmask: {path}: larger than {MAX_INPUT // 2**20} MB, skipped", file=sys.stderr)
             return None
         with open(path, "rb") as f:
-            return f.read(MAX_INPUT + 1)[:MAX_INPUT]          # the size can change between stat and read
+            # read what stat promised (+1 to notice growth), never MAX_INPUT: read(n) reserves n bytes up front
+            return f.read(st.st_size + 1)[:MAX_INPUT]
     except OSError as e:
         print(f"unmask: {path}: {e.strerror or e}", file=sys.stderr)
         return None
@@ -149,6 +150,7 @@ def main(argv: list[str] | None = None) -> int:
             for i, s in enumerate(report.stages(root)):
                 # the name is built from the hash and our own kind label, never from the sample: no traversal
                 (out / f"{i + 1:02d}_{s.sha256[:16]}_{s.kind}.bin").write_bytes(s.data)
+        del root, data, tracer          # one file's stages are released before the next file is read
     if args.json and chunks:
         print(chunks[0] if len(chunks) == 1 else "[\n" + ",\n".join(chunks) + "\n]")
     if args.iocs:

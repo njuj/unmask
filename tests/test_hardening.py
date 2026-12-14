@@ -458,5 +458,292 @@ class RDAP(unittest.TestCase):
         self.assertTrue(_lookup_target("kira-lab.duckdns.org"))
 
 
+# ── 0.3.0 validation pass: forged .NET structures, AsyncRAT shape, time, memory, STIX ────────────────
+
+def resources_v2(entries: list[tuple[str, int]], tail: bytes) -> bytes:
+    """A version-2 .resources file (typed entries, no custom types) whose entries point into `tail`."""
+    names, pos = b"", []
+    for name, offset in entries:
+        pos.append(len(names))
+        n = name.encode("utf-16-le")
+        names += bytes([len(n)]) + n + struct.pack("<i", offset)
+    pre = struct.pack("<III", 0xBEEFCACE, 2, 0) + struct.pack("<iii", 2, len(entries), 0)
+    pre += b"P" * ((8 - len(pre) % 8) % 8) + b"\0" * 4 * len(entries) + struct.pack(f"<{len(entries)}i", *pos)
+    return pre + struct.pack("<i", len(pre) + 4 + len(names)) + names + tail
+
+
+def byte_array(payload: bytes, claimed: int | None = None) -> bytes:
+    return b"\x20" + struct.pack("<i", len(payload) if claimed is None else claimed) + payload
+
+
+class ForgedResourceEntries(unittest.TestCase):
+    """.resources entries: each case keeps the real entry discoverable."""
+
+    def entries(self, data):
+        return dict(dotnet.read_resources(data))
+
+    def test_oversized_length_is_cut_at_the_next_entry(self):
+        a = byte_array(b"x" * 11, claimed=0x7FFFFFFF)
+        data = resources_v2([("forged", 0), ("real", len(a))], a + byte_array(b"REALDATA"))
+        got = self.entries(data)
+        self.assertEqual(got["real"], b"REALDATA")
+        self.assertEqual(got["forged"], b"x" * 11)
+
+    def test_invalid_offsets_are_skipped(self):
+        data = resources_v2([("neg", -5), ("far", 10**6), ("real", 0)], byte_array(b"REALDATA"))
+        self.assertEqual(self.entries(data), {"real": b"REALDATA"})
+
+    def test_duplicate_offsets_are_read_once(self):
+        data = resources_v2([("a", 0), ("b", 0), ("c", 0)], byte_array(b"REALDATA"))
+        self.assertEqual(list(self.entries(data).values()), [b"REALDATA"])
+
+    def test_overlapping_entry_starting_inside_another(self):
+        body = byte_array(b"A" * 16)                         # 21 bytes; "inner" starts in its payload
+        data = resources_v2([("outer", 0), ("inner", 9)], body + byte_array(b"REALDATA"))
+        got = self.entries(data)
+        self.assertEqual(got["outer"], b"A" * 4)              # cut where "inner" starts
+        self.assertLessEqual(sum(map(len, got.values())), len(data))
+
+    def test_negative_length_gives_nothing(self):
+        data = resources_v2([("neg", 0), ("real", 5)], byte_array(b"", claimed=-1) + byte_array(b"REALDATA"))
+        got = self.entries(data)
+        self.assertEqual((got["neg"], got["real"]), (b"", b"REALDATA"))
+
+    def test_an_entry_running_off_the_end_does_not_hide_the_others(self):
+        tail = byte_array(b"REALDATA") + b"\xff\xff"          # a type code whose 7-bit integer never ends
+        data = resources_v2([("real", 0), ("broken", len(tail) - 2)], tail)
+        self.assertEqual(self.entries(data), {"real": b"REALDATA"})
+
+
+def fake_metadata(data: bytes, rows: dict, blob: bytes = b"\0", strings: bytes = b"\0name\0") -> dotnet.Metadata:
+    """Metadata over `data` mapped at RVA 0x1000, with hand-written tables: no PE or heaps to forge."""
+    m = dotnet.Metadata.__new__(dotnet.Metadata)
+    m.pe = pe.PE(data, 0x14C, False, 0, 0, [pe.Section(".text", 0x1000, len(data), 0, len(data), 0)], [], 0)
+    m.rows, m.res_rva, m.strings_heap, m.blob_heap, m.us_heap, m.skipped = rows, 0x1000, strings, blob, b"", 0
+    return m
+
+
+class ForgedManifestResources(unittest.TestCase):
+    def test_real_resource_survives_forged_neighbours(self):
+        data = bytearray(0x400)
+        struct.pack_into("<I", data, 0x100, 0x7FFFFFFF)                  # claims 2 GB
+        struct.pack_into("<I", data, 0x200, 16)
+        data[0x204:0x214] = b"R" * 16
+        rows = {0x28: [(0x100, 0, 1, 0),           # oversized: skipped and counted
+                       (0x900000, 0, 1, 0),        # outside the file: ignored
+                       (0x200, 0, 1, 0x26 << 2),   # lives in another file (implementation set): ignored
+                       (0x200, 0, 1, 0),           # the real one
+                       (0x200, 0, 1, 0)]}          # repeated: read once
+        m = fake_metadata(bytes(data), rows)
+        out = m._resources()
+        self.assertEqual([b.data for b in out], [b"R" * 16])
+        self.assertEqual(m.skipped, 1)
+
+    def test_overlapping_entries_cannot_exceed_the_file(self):
+        data = bytearray(0x1000)
+        for off in range(0, 0x800, 0x10):
+            struct.pack_into("<I", data, off, 0x1000 - off - 4)          # each claims the rest of the file
+        m = fake_metadata(bytes(data), {0x28: [(off, 0, 1, 0) for off in range(0, 0x800, 0x10)]})
+        out = m._resources()
+        self.assertLessEqual(sum(len(b.data) for b in out), len(data))
+        self.assertGreater(m.skipped, 0)                                 # reported, so the analysis says incomplete
+
+
+class ForgedStaticArrays(unittest.TestCase):
+    # blob heap: [1] FieldRVA signature of a value type in TypeDef row 1, [5] row 2, [9] not 0x06 0x11, [13] TypeRef
+    BLOB = b"\0" + b"\x03\x06\x11\x04" + b"\x03\x06\x11\x08" + b"\x03\x07\x11\x04" + b"\x03\x06\x11\x05"
+
+    def metadata(self, field_rva_rows, sizes=(64, 0x7FFFFFFF)):
+        data = bytearray(0x400)
+        data[0x200:0x240] = b"Q" * 64
+        rows = {0x04: [(0, 1, 1), (0, 1, 5), (0, 1, 9), (0, 1, 13)],     # fields 1..4 with the signatures above
+                0x0F: [(8, sizes[0], 1), (8, sizes[1], 2)],              # ClassLayout: TypeDef 1 -> 64, 2 -> 2 GB
+                0x1D: field_rva_rows}
+        return fake_metadata(bytes(data), rows, blob=self.BLOB)
+
+    def test_real_array_after_malformed_ones(self):
+        m = self.metadata([(0x1000, 2),          # oversized class size: skipped and counted
+                           (0x1010, 3),          # malformed signature: ignored
+                           (0x1020, 4),          # TypeRef, no layout: ignored
+                           (0x1030, 99),         # field row out of range: ignored
+                           (0x900000, 1),        # RVA outside the file: ignored, not charged
+                           (0x1200, 1),          # the real 64-byte array
+                           (0x1200, 1)])         # repeated RVA: read once
+        out = m._arrays()
+        self.assertEqual([b.data for b in out], [b"Q" * 64])
+        self.assertEqual(m.skipped, 1)
+
+    def test_small_arrays_are_not_payloads(self):
+        self.assertEqual(self.metadata([(0x1200, 1)], sizes=(16, 16))._arrays(), [])
+
+    def test_overlapping_arrays_cannot_exceed_the_file(self):
+        m = self.metadata([(0x1000 + k, 1) for k in range(0, 0x380, 4)], sizes=(0x80, 0))
+        out = m._arrays()
+        self.assertLessEqual(sum(len(b.data) for b in out), 0x400)
+        self.assertGreater(m.skipped, 0)
+
+    def test_skipped_entries_make_the_analysis_incomplete(self):
+        from unittest import mock
+        real = dotnet.read_assembly
+        def forged(p):
+            a = real(p)
+            a.skipped = 2
+            return a
+        with mock.patch("unmask.trace.dotnet.read_assembly", forged):
+            root = trace(sample("njrat_07d"), "nj.exe")
+        self.assertTrue(any("forged table" in x for x in root.limits))
+        self.assertIn("incomplete", report.render(root, 0, color=False))
+
+
+class EmbeddedExecutables(unittest.TestCase):
+    def test_each_embedded_executable_is_cut_to_its_own_sections(self):
+        nj = sample("njrat_07d")
+        tail = bytearray(os.urandom(2 * 2**20))
+        for k in range(8):
+            tail[4096 + k * 65536:4096 + k * 65536 + len(nj)] = nj
+        root = trace(sample("bait_booster") + bytes(tail), "carrier.exe")
+        embedded = [s for s in root.walk() if s.origin.startswith("executable embedded")]
+        self.assertTrue(embedded)
+        self.assertTrue(all(len(s.data) == 65536 for s in embedded[:-1]))   # each up to the next header
+        self.assertLessEqual(sum(len(s.data) for s in embedded), len(tail))
+        self.assertIn("njRAT", {s.config.family for s in report.stages(root) if s.config})
+
+    def test_a_single_embedded_executable_keeps_everything_after_it(self):
+        nj = sample("njrat_07d")
+        tail = b"\0" * 4096 + nj + b"appended payload " * 100        # its overlay stays with it, as in 0.2.0
+        root = trace(sample("bait_booster") + tail, "carrier.exe")
+        embedded = [s for s in root.walk() if s.origin.startswith("executable embedded")]
+        self.assertEqual([len(s.data) for s in embedded], [len(tail) - 4096])
+
+    def test_many_mz_bytes_are_cheap(self):
+        started = time.monotonic()
+        root = trace(sample("bait_booster") + b"MZ" * 4 * 2**20, "carrier.exe")   # 8 MB of "MZ"
+        self.assertLess(time.monotonic() - started, 20)
+        self.assertEqual([s for s in root.walk() if s.origin.startswith("executable embedded")], [])
+
+
+def sealed_settings(n_hashes: int) -> Assembly:
+    """A legitimate TLS client's settings: AsyncRAT-like field names and SHA-512 hashes in base64 (88 chars,
+    the same length as a sealed AsyncRAT value). Nothing here is encrypted."""
+    import base64
+    import hashlib
+    vals = {"Version": "2.4.1", "Hosts": "api.example-corp.com", "Ports": "443", "Group": "production",
+            "Delay": "5", "Key": base64.b64encode(b"app-signing-key-v2").decode(), "Certificate": "-----BEGIN-----"}
+    for i in range(n_hashes):
+        vals[f"Hash{i}"] = base64.b64encode(hashlib.sha512(f"module{i}".encode()).digest()).decode()
+    t = TypeInfo("Corp.Client", "Settings", list(vals), [], [], values=vals)
+    return Assembly("Client", "2.4.1.0", [t], [], [], [], [], [], None)
+
+
+class AsyncRATShape(unittest.TestCase):
+    def test_names_and_hash_shaped_values_are_never_more_than_suspicious(self):
+        for n in (0, 3, 6):
+            with self.subTest(hashes=n):
+                cfg = families.extract(sealed_settings(n))
+                self.assertEqual((cfg.family, cfg.confidence), ("AsyncRAT", "suspicious"))
+                st = Stage("client.exe", "pe", b"MZ")
+                st.config = cfg
+                self.assertEqual(report.assessment(st)["verdict"], "suspicious")
+
+    def test_a_decrypted_configuration_is_still_confirmed(self):
+        self.assertEqual(trace(sample("asyncrat"), "a").config.confidence, "confirmed")
+
+
+class TimeLimit(unittest.TestCase):
+    @staticmethod
+    def forged_types(n: int) -> Assembly:
+        """Types shaped like AsyncRAT settings that no key opens: each costs up to 40 PBKDF2 runs."""
+        import base64
+        types = []
+        for i in range(n):
+            vals = {"Key": base64.b64encode(f"password-{i}".encode()).decode()}
+            vals.update({f"v{j}": base64.b64encode(os.urandom(80)).decode() for j in range(3)})
+            types.append(TypeInfo("X", f"T{i}", list(vals), [], [], values=vals))
+        return Assembly("X", "1.0.0.0", types, [], [], [], [], [], None)
+
+    def test_key_search_stops_at_the_deadline(self):
+        started = time.monotonic()
+        with self.assertRaises(families.OutOfTime):
+            families.extract(self.forged_types(50), deadline=started + 0.5)
+        self.assertLess(time.monotonic() - started, 3)           # 50 types would take ~45 s unbounded
+
+    def test_cli_timeout_ends_the_analysis_and_reports_it(self):
+        # 40 distinct copies of the AsyncRAT sample (each needs PBKDF2) in one ZIP
+        members = {f"c{i}.exe": sample("asyncrat") + os.urandom(64) for i in range(40)}
+        with tempfile.TemporaryDirectory() as d:
+            z = Path(d, "many.zip")
+            z.write_bytes(zip_of(members))
+            started = time.monotonic()
+            r = run_cli(str(z), "--json", "--timeout", "1")
+            took = time.monotonic() - started
+        doc = json.loads(r.stdout)
+        self.assertIn("the time limit for this sample was reached", doc["case"]["limits_hit"])
+        self.assertTrue(any("analysis limit hit" in x for x in doc["assessment"]["limitations"]))
+        self.assertEqual(r.returncode, 1)                       # what was found before the limit is reported
+        self.assertLess(took, 30)
+
+
+class STIXSubset(unittest.TestCase):
+    REQUIRED = {"malware": {"type", "spec_version", "id", "created", "modified", "name", "is_family"},
+                "indicator": {"type", "spec_version", "id", "created", "modified", "pattern", "pattern_type",
+                              "valid_from"},
+                "relationship": {"type", "spec_version", "id", "created", "modified", "relationship_type",
+                                 "source_ref", "target_ref"}}
+    STAMP = re.compile(r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$")
+
+    def check(self, b: dict):
+        self.assertEqual(set(b), {"type", "id", "objects"})
+        self.assertRegex(b["id"], r"^bundle--[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$")
+        ids = [o["id"] for o in b["objects"]]
+        self.assertEqual(len(ids), len(set(ids)))
+        by_id = {o["id"]: o for o in b["objects"]}
+        for o in b["objects"]:
+            self.assertIn(o["type"], self.REQUIRED)
+            self.assertLessEqual(self.REQUIRED[o["type"]], set(o))
+            self.assertTrue(o["id"].startswith(o["type"] + "--"))
+            for k in ("created", "modified") + (("valid_from",) if o["type"] == "indicator" else ()):
+                self.assertRegex(o[k], self.STAMP)
+            for k in o:
+                self.assertRegex(k, r"^(?:[a-z0-9_]{3,250}|id)$")
+            if o["type"] == "indicator":
+                self.assertEqual(o["pattern_type"], "stix")
+                self.assertRegex(o["pattern"], r"^\[(domain-name|ipv4-addr|ipv6-addr|url|file):"
+                                               r"(value|hashes\.'SHA-256') = '(?:[^'\\]|\\.)*'\]$")
+            if o["type"] == "relationship":
+                self.assertEqual(o["relationship_type"], "indicates")
+                self.assertEqual(by_id[o["source_ref"]]["type"], "indicator")
+                self.assertEqual(by_id[o["target_ref"]]["type"], "malware")
+
+    def test_every_sample(self):
+        for name in ("njrat_07d", "njrat_lime", "xworm_v5", "xworm_obfuscated", "asyncrat", "dcrat_obfuscated",
+                     "bait_booster"):
+            with self.subTest(name):
+                self.check(stix.bundle(trace(sample(name), name)))
+
+    def test_ids_are_stable_and_content_derived(self):
+        a = stix.bundle(trace(sample("xworm_v5"), "x"))
+        b = stix.bundle(trace(sample("xworm_v5"), "renamed.exe"))
+        self.assertEqual(sorted(o["id"] for o in a["objects"] if o["type"] != "indicator" or "file" not in
+                                o["pattern"]),
+                         sorted(o["id"] for o in b["objects"] if o["type"] != "indicator" or "file" not in
+                                o["pattern"]))
+        self.assertEqual(stix._id("indicator", "[x]"), stix._id("indicator", "[x]"))
+        self.assertNotEqual(stix._id("indicator", "[x]"), stix._id("indicator", "[y]"))
+
+    def test_non_public_addresses_are_not_indicators(self):
+        for host in ("10.1.2.3", "172.16.0.9", "192.168.1.5", "127.0.0.1", "169.254.1.1", "100.64.0.1",
+                     "192.0.2.4", "198.51.100.7", "203.0.113.45", "0.0.0.0", "::1", "fc00::1", "fe80::1",
+                     "2001:db8::1"):
+            self.assertIsNone(stix._host_pattern(host), host)
+        self.assertEqual(stix._host_pattern("45.88.10.20"), "[ipv4-addr:value = '45.88.10.20']")
+        self.assertEqual(stix._host_pattern("2606:4700::1111"), "[ipv6-addr:value = '2606:4700::1111']")
+        self.assertEqual(stix._host_pattern("Kira-Lab.DuckDNS.org"), "[domain-name:value = 'kira-lab.duckdns.org']")
+
+    def test_reserved_names_are_not_indicators(self):
+        for host in ("c2.example.com", "printer.local", "box.test", "x.invalid", "a.localhost", "example.org"):
+            self.assertIsNone(stix._host_pattern(host), host)
+
+
+
 if __name__ == "__main__":
     unittest.main()

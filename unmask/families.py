@@ -13,6 +13,7 @@ import hashlib
 import hmac
 import ipaddress
 import re
+import time
 from dataclasses import dataclass, field
 
 from . import aes
@@ -141,7 +142,7 @@ def _nj_accept(named: int, separator, version, strings: dict) -> bool:
     return bool(separator and version and has_host and has_port)
 
 
-def njrat(asm: Assembly) -> Config | None:
+def njrat(asm: Assembly, deadline: float | None = None) -> Config | None:
     best = None
     for t in asm.types:
         values = {k: v for k, v in t.values.items() if isinstance(v, (str, int))}
@@ -253,7 +254,7 @@ def _plain(b: bytes | None) -> str | None:
     return s if all(c.isprintable() for c in s) else None
 
 
-def xworm(asm: Assembly) -> Config | None:
+def xworm(asm: Assembly, deadline: float | None = None) -> Config | None:
     for t in asm.types:
         strings = {k: v for k, v in t.values.items() if isinstance(v, str)}
         blobs = {k: b for k, v in strings.items() if (b := _cipher_blob(v)) is not None}
@@ -263,6 +264,7 @@ def xworm(asm: Assembly) -> Config | None:
         plain = [v for k, v in strings.items() if k not in blobs and 4 <= len(v) <= 64]
         extra = [s for s in asm.user_strings if 4 <= len(s) <= 64 and s not in plain]
         for mutex in plain + extra[:200]:
+            _check(deadline)
             key = xworm_key(mutex)
             decrypted = {k: _plain(aes.decrypt_ecb(key, b)) for k, b in blobs.items()}
             good = {k: v for k, v in decrypted.items() if v is not None}
@@ -423,7 +425,7 @@ def _async_salts(asm: Assembly, t: TypeInfo):
             yield cand
 
 
-def asyncrat(asm: Assembly) -> Config | None:
+def asyncrat(asm: Assembly, deadline: float | None = None) -> Config | None:
     for t in asm.types:
         strings = {k: v for k, v in t.values.items() if isinstance(v, str)}
         blobs = {k: b for k, v in strings.items() if (b := _async_blob(v)) is not None}
@@ -438,6 +440,7 @@ def asyncrat(asm: Assembly) -> Config | None:
                     if runs >= MAX_KDF:
                         break
                     runs += 1
+                    _check(deadline)
                     ak, hk = async_keys(password.encode("utf-8"), salt)
                     if async_decrypt(ak, hk, probe) is None:
                         continue
@@ -448,11 +451,12 @@ def asyncrat(asm: Assembly) -> Config | None:
             family, basis = _async_family(asm, "")
             cfg = Config(family, location=t.full)
             cfg.add("Status", "recognised", "no key and salt pair passed the HMAC check, values left sealed")
-            # field names can be copied; with sealed values in the HMAC layout beside them it is more than names
-            cfg.confidence = "high" if len(blobs) >= 3 else "suspicious"
+            # names and base64 lengths only: a TLS client with SHA-512 hashes has the same shape. Nothing was
+            # decrypted, so this stays "suspicious" however many values look sealed.
+            cfg.confidence = "suspicious"
             cfg.evidence.append(Evidence(
                 "asyncrat.settings-fields", f"settings field names {', '.join(sorted(hits))}"
-                + (f" and {len(blobs)} values in the HMAC | IV | AES layout" if blobs else ""),
+                + (f" and {len(blobs)} base64 values long enough for the HMAC | IV | AES layout" if blobs else ""),
                 f"static constructor of {t.full}", "the AsyncRAT client's Settings class; not decrypted",
                 cfg.confidence))
             cfg.evidence.append(basis)
@@ -572,9 +576,20 @@ def _async_config(asm: Assembly, t: TypeInfo, strings: dict, plain: dict, kname:
 EXTRACTORS = [xworm, njrat, asyncrat]
 
 
-def extract(asm: Assembly) -> Config | None:
+class OutOfTime(Exception):
+    """The deadline passed during a key search; the configuration may be there but was not reached."""
+
+
+def _check(deadline: float | None) -> None:
+    if deadline is not None and time.monotonic() >= deadline:
+        raise OutOfTime
+
+
+def extract(asm: Assembly, deadline: float | None = None) -> Config | None:
+    """The configuration, or None. Raises OutOfTime when `deadline` (time.monotonic()) passes during a
+    key search: PBKDF2 and AES trials are the expensive part, and a forged assembly can multiply them."""
     for fn in EXTRACTORS:
-        cfg = fn(asm)
+        cfg = fn(asm, deadline)
         if cfg:
             return cfg
     return None

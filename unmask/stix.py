@@ -26,13 +26,21 @@ def _quote(v: str) -> str:
     return "'" + v.replace("\\", "\\\\").replace("'", "\\'") + "'"
 
 
+# names that never resolve on the internet (RFC 2606, 6761, 6762, 8375): documentation and local networks
+RESERVED_NAMES = ("example", "example.com", "example.net", "example.org", "test", "invalid", "localhost", "local",
+                  "home.arpa")
+
+
 def _host_pattern(host: str) -> str | None:
     """None for a private, loopback or documentation address: shared as an indicator it would make
     other people block their own networks."""
     try:
         ip = ipaddress.ip_address(host)
     except ValueError:
-        return f"[domain-name:value = {_quote(host.lower())}]"
+        name = host.lower().rstrip(".")
+        if name in RESERVED_NAMES or name.endswith(tuple("." + n for n in RESERVED_NAMES)):
+            return None
+        return f"[domain-name:value = {_quote(name)}]"
     if not ip.is_global:
         return None
     return f"[{'ipv4' if ip.version == 4 else 'ipv6'}-addr:value = {_quote(host)}]"

@@ -76,6 +76,19 @@ class Tracer:
         if what not in self.limits_hit:
             self.limits_hit.append(what)
 
+    def _forged(self, stage: Stage, what: str) -> None:
+        """A table that claims more bytes than the file holds was cut to stay bounded: what it hid may be
+        exactly the payload, so the analysis is reported incomplete, not clean."""
+        stage.notes.append(what)
+        limit = "a forged table claimed more data than the file holds; some entries were not read"
+        if limit not in self.limits_hit:
+            self.limits_hit.append(limit)
+
+    def _out_of_time(self, stage: Stage, what: str) -> None:
+        stage.notes.append(f"{what}: the time limit for this sample was reached")
+        if "the time limit for this sample was reached" not in self.limits_hit:
+            self.limits_hit.append("the time limit for this sample was reached")
+
     def trace(self, data: bytes, name: str, how: list[str] | None = None, origin: str = "input", depth: int = 0,
               kind: str | None = None) -> Stage:
         stage = Stage(name, kind or layers.sniff(data), data, how or [], origin)
@@ -109,9 +122,7 @@ class Tracer:
             stage.notes.append(f"{stage.kind.upper()} archive: extract it (7-Zip) and run unmask on the files inside")
         for where, blob, *before in blobs:
             if time.monotonic() >= self.deadline:
-                stage.notes.append("stopped early: the time limit for this sample was reached")
-                if "the time limit for this sample was reached" not in self.limits_hit:
-                    self.limits_hit.append("the time limit for this sample was reached")
+                self._out_of_time(stage, "stopped early")
                 break
             found = layers.find(blob)
             if found is None:
@@ -139,10 +150,13 @@ class Tracer:
                 asm = None
             if asm:
                 stage.detail = f".NET {what}, assembly \"{asm.name}\"" + (f", entry {asm.entry}" if asm.entry else "")
-                stage.config = families.extract(asm)
+                try:
+                    stage.config = families.extract(asm, self.deadline)
+                except families.OutOfTime:
+                    self._out_of_time(stage, "stopped during the configuration key search")
                 if asm.skipped:
-                    stage.notes.append(f"{asm.skipped} .NET resource(s) or array(s) not read: their tables claim "
-                                       "more bytes than the file holds (forged)")
+                    self._forged(stage, f"{asm.skipped} .NET resource(s) or array(s) not read: their tables claim "
+                                        "more bytes than the file holds (forged)")
                 blobs += [(b.origin, b.data) for b in asm.resources]
                 blobs += [(b.origin, b.data) for b in asm.arrays]
                 long = [s for s in asm.user_strings if len(s) >= 200]
@@ -166,12 +180,21 @@ class Tracer:
             if b"AutoIt" in stage.data[:0x100000] or b"AU3!EA06" in stage.data:
                 stage.notes.append("AutoIt-compiled: decompile the script (e.g. with AutoIt-Ripper) and run unmask on it")
         if p.resources_skipped:
-            stage.notes.append(f"{p.resources_skipped} resource(s) not read: the resource table claims more bytes "
-                               "than the file holds (forged)")
+            self._forged(stage, f"{p.resources_skipped} resource(s) not read: the resource table claims more bytes "
+                                "than the file holds (forged)")
         if p.overlay and len(p.overlay) >= 64:
             blobs.append((f"overlay ({len(p.overlay):,} bytes after the last section)", p.overlay))
-        for off in _embedded_pe(stage.data):
-            blobs.append((f"executable embedded at offset {off:#x}", stage.data[off:]))
+        budget = len(stage.data)          # embedded executables never add up to more than their carrier
+        offsets = sorted(_embedded_pe(stage.data))
+        for off, nxt in zip(offsets, offsets[1:] + [len(stage.data)]):
+            # its own sections, and its own overlay up to the next header (a dropper's payload sits there)
+            size = max(_pe_extent(stage.data, off), nxt - off)
+            if size > budget:
+                self._forged(stage, f"executable header at offset {off:#x} not opened: its sections overlap "
+                                    "others already taken (forged)")
+                continue
+            budget -= size
+            blobs.append((f"executable embedded at offset {off:#x}", stage.data[off:off + size]))
         return blobs
 
     def _zip(self, stage: Stage) -> list[tuple[str, bytes]]:
@@ -297,11 +320,27 @@ def _embedded_pe(data: bytes) -> list[int]:
     out = []
     for m in re.finditer(rb"MZ", data[2:]):
         off = m.start() + 2
-        if pe.is_pe(data[off:off + 0x400]) or (len(data) - off > 0x40 and pe.is_pe(data[off:])):
+        if off + 0x40 > len(data):
+            break
+        lfanew = struct.unpack_from("<I", data, off + 0x3C)[0]   # in place: data[off:] copied the rest per "MZ"
+        if data[off + lfanew:off + lfanew + 4] == b"PE\0\0":
             out.append(off)
             if len(out) >= 8:
                 break
     return out
+
+
+def _pe_extent(data: bytes, off: int) -> int:
+    """How far an executable embedded at `off` reaches: the end of its last section, from its own headers.
+    Slicing to the end of the carrier instead made every embedded executable a copy of everything after it
+    (8 headers in a 60 MB file held 2.9 GB)."""
+    rest = len(data) - off
+    try:
+        sections = pe.parse(data[off:off + 0x10000]).sections
+    except pe.PEError:
+        return min(rest, 0x10000)
+    end = max((s.raw + s.rawsize for s in sections if s.rawsize), default=0)
+    return min(rest, end) if end > 0 else min(rest, 0x10000)
 
 
 def _big_literals(texts: list[str]) -> list[str]:

@@ -528,15 +528,18 @@ def _read_resources(data: bytes) -> list[tuple[str, bytes]]:
         if version == 1:
             out.append((name, data[start:nxt]))
             continue
-        code, q = _7bit(data, start)
-        if code == 1:                                          # string
-            n, q = _7bit(data, q)
-            out.append((name, data[q:min(q + n, nxt)]))
-        elif code in (0x20, 0x21):                             # byte[] / stream
-            n = struct.unpack_from("<i", data, q)[0]
-            out.append((name, data[q + 4:min(q + 4 + max(n, 0), nxt)]))
-        elif code >= 0x40:                                     # a serialized object (Bitmap and the like)
-            out.append((name, data[q:nxt]))
+        try:                                                   # one damaged entry must not hide the others
+            code, q = _7bit(data, start)
+            if code == 1:                                      # string
+                n, q = _7bit(data, q)
+                out.append((name, data[q:min(q + n, nxt)]))
+            elif code in (0x20, 0x21):                         # byte[] / stream
+                n = struct.unpack_from("<i", data, q)[0]
+                out.append((name, data[q + 4:min(q + 4 + max(n, 0), nxt)]))
+            elif code >= 0x40:                                 # a serialized object (Bitmap and the like)
+                out.append((name, data[q:nxt]))
+        except (IndexError, struct.error, DotNetError):
+            continue
     return out
 
 

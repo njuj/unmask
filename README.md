@@ -89,8 +89,8 @@ seen, where, why it matters and how strong it is. The levels, strongest first:
 | Level | Meaning | Where unmask uses it |
 |---|---|---|
 | `confirmed` | verified cryptographically | XWorm: several values decrypt under the mutex-derived key to valid padding and text. AsyncRAT / DcRat / VenomRAT: a 256-bit HMAC passes. The builder's own DcRat / VenomRAT salt names the fork |
-| `high` | several specific, independent indicators agree | njRAT with the builder's own field names, a separator and a C2; an AsyncRAT `Settings` class whose values stay sealed; a fork named by its decrypted certificate or version |
-| `suspicious` | fits the family, could be copied or coincidental | njRAT whose field names were renamed (a separator, a version, a host and a port together) |
+| `high` | several specific, independent indicators agree | njRAT with the builder's own field names, a separator and a C2; a fork named by its decrypted certificate or version |
+| `suspicious` | fits the family, could be copied or coincidental | njRAT whose field names were renamed (a separator, a version, a host and a port together); an AsyncRAT-shaped `Settings` class whose values no key opens (a TLS client with SHA-512 hashes in Base64 has the same shape) |
 | `weak` | a generic keyword or API reference | every script / API "behaviour" (`Invoke-Expression`, `VirtualAlloc`, `Assembly.Load`…): legitimate software has them too |
 | `informational` | context, not an indicator | version strings, renamed-field notes |
 
@@ -145,8 +145,8 @@ rest of a batch.
 * **YARA** (`--yara`): one rule per configuration from the values as stored (UTF-16), escaped so a value
   cannot break the rule.
 * **STIX 2.1** (`--stix`): a subset, not the whole standard: `malware`, `indicator` (domain, IPv4/IPv6, URL
-  and file SHA-256 patterns) and `indicates` relationships. Private, loopback and documentation addresses
-  are left out: shared as indicators they would make others block their own networks. Ids are UUIDv5 of
+  and file SHA-256 patterns) and `indicates` relationships. Private, loopback and documentation addresses,
+  and reserved names (`example.com`, `.test`, `.local`, `.invalid`, `.localhost`, `home.arpa`), are left out: shared as indicators they would make others block their own networks. Ids are UUIDv5 of
   the content, so the same sample gives the same ids (STIX recommends v4 for these objects; v5 is a
   deliberate choice for deduplication). unmask's confidence word is kept as `x_unmask_confidence`, not
   turned into a number.
@@ -173,13 +173,14 @@ Telegram's abuse desk needs) and `<redacted>` for the secret, unless `--show-sec
   | stages / depth | 200 / 16 |
   | blobs examined per search | 256 |
   | ZIP members opened | 200 |
-  | time | `--timeout`, 300 s; checked between stages (one PBKDF2 or decode step is not interrupted) |
+  | time | `--timeout`, 300 s; checked between stages and between key trials (one PBKDF2 run or decode step is not interrupted) |
 
   A limit that is hit is noted on the stage, printed as `limit … the analysis above is incomplete`, and
   listed in the JSON `case.limits_hit`. Resource tables (PE, .NET manifest resources, static arrays,
   `.resources` entries) never yield more bytes than the file holds, whatever their counts say: an entry
   named twice is read once, and an entry past that bound is skipped (not the ones after it) and noted
-  on the stage as a forged table.
+  on the stage as a forged table, which also marks the analysis incomplete. An executable embedded in
+  another is cut to the end of its own last section, so eight of them cannot copy the carrier eight times.
   There is no compression-*ratio* limit on purpose: malware is often padded with hundreds of MB of zeros,
   so the absolute size limit is what keeps memory bounded.
 * **Terminal safety.** Names and values from a sample are printed with control characters and bidi
