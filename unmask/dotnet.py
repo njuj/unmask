@@ -4,6 +4,7 @@ embedded resources, and the raw arrays a loader keeps its payload in. Nothing is
 
 from __future__ import annotations
 
+import bisect
 import struct
 from dataclasses import dataclass, field
 
@@ -131,6 +132,7 @@ class Assembly:
     resources: list[Blob]
     arrays: list[Blob]             # static byte arrays (FieldRVA)
     entry: str | None
+    skipped: int = 0               # resources / arrays not read: their table claims more bytes than the file
 
 
 def _cuint(data: bytes, off: int) -> tuple[int, int]:
@@ -198,6 +200,7 @@ class Metadata:
         if not pe.is_dotnet:
             raise DotNetError("not a .NET assembly")
         self.pe = pe
+        self.skipped = 0                   # resources / arrays past the "no more bytes than the file" bound
         try:
             cli = pe.read(pe.dirs[14][0], 72)
         except PEError as e:
@@ -385,8 +388,9 @@ class Metadata:
             name = self.string(self.rows[0x00][0][1])
 
         idents = sorted({s for s in self.strings_heap.decode("utf-8", "replace").split("\0") if s})
+        resources, arrays = self._resources(), self._arrays()
         return Assembly(name, version, types, self.all_user_strings(), idents, sorted(set(member_refs.values())),
-                        self._resources(), self._arrays(), entry)
+                        resources, arrays, entry, self.skipped)
 
     def _member_refs(self) -> dict[int, str]:
         out = {}
@@ -423,26 +427,32 @@ class Metadata:
                 pending, through = None, None
 
     def _resources(self) -> list[Blob]:
-        out = []
+        out, seen, budget = [], set(), len(self.pe.data)
         for offset, _, name, impl in self.rows.get(0x28, []):
-            if impl:                                          # lives in another file
+            if impl or offset in seen:                        # lives in another file, or a forged repeat
                 continue
+            seen.add(offset)
             try:
                 head = self.pe.read(self.res_rva + offset, 4)
                 size = struct.unpack("<I", head)[0]
+                if size > budget:          # real resources never add up to more than the file; skip, do not stop,
+                    self.skipped += 1      # so a forged entry placed first cannot hide the real ones after it
+                    continue
                 data = self.pe.read(self.res_rva + offset + 4, size)
             except PEError:
                 continue
+            budget -= size
             out.append(Blob(f"resource {self.string(name)}", data))   # .resources files are opened as a stage
         return out
 
     def _arrays(self) -> list[Blob]:
         fields = self.rows.get(0x04, [])
         layouts = {row[2]: row[1] for row in self.rows.get(0x0F, [])}   # TypeDef row -> class size
-        out = []
+        out, seen, budget = [], set(), len(self.pe.data)
         for rva, frow in self.rows.get(0x1D, []):
-            if not 1 <= frow <= len(fields):
+            if not 1 <= frow <= len(fields) or rva in seen:
                 continue
+            seen.add(rva)
             sig = self.blob(fields[frow - 1][2])
             size = None
             if len(sig) >= 3 and sig[0] == 0x06 and sig[1] == 0x11:
@@ -452,17 +462,31 @@ class Metadata:
                     continue
                 tid, row = self.coded("TypeDefOrRef", coded)
                 size = layouts.get(row) if tid == 0x02 else None
-            if size and size >= 32:
+            if size and size >= 32 and size > budget:         # overlapping forged arrays: never copy past the file
+                self.skipped += 1
+            elif size and size >= 32:
                 try:
                     out.append(Blob(f"static array {self.string(fields[frow - 1][1])}", self.pe.read(rva, size)))
                 except PEError:
-                    pass
+                    continue
+                budget -= size
         return out
 
 
 def read_resources(data: bytes) -> list[tuple[str, bytes]]:
     """The entries of a .resources file (System.Resources.ResourceReader format): byte arrays, streams and
-    strings as bytes; other serialized objects (images) as their raw bytes, where loaders also hide payloads."""
+    strings as bytes; other serialized objects (images) as their raw bytes, where loaders also hide payloads.
+
+    Every entry is cut to the bytes between its own start and the next entry's, and an offset shared by
+    several names is read once: ResourceWriter never does either, a forged file that does would otherwise
+    turn a 2 MB resource into gigabytes of copies."""
+    try:
+        return _read_resources(data)
+    except (struct.error, IndexError) as e:
+        raise DotNetError(f"truncated .resources: {e}") from None
+
+
+def _read_resources(data: bytes) -> list[tuple[str, bytes]]:
     magic, header_version, skip = struct.unpack_from("<III", data, 0)
     if magic != 0xBEEFCACE:
         raise DotNetError("not a .resources file")
@@ -493,22 +517,29 @@ def read_resources(data: bytes) -> list[tuple[str, bytes]]:
         name = data[q:q + n].decode("utf-16-le", "replace")
         offset = struct.unpack_from("<i", data, q + n)[0]
         entries.append((name, data_section + offset))
-    ordered = sorted(o for _, o in entries)
-    out = []
+    ordered = sorted({o for _, o in entries})
+    out, done = [], set()
     for name, start in entries:
-        nxt = next((o for o in ordered if o > start), len(data))
+        if start in done or not 0 <= start < len(data):
+            continue
+        done.add(start)
+        i = bisect.bisect_right(ordered, start)
+        nxt = ordered[i] if i < len(ordered) else len(data)
         if version == 1:
             out.append((name, data[start:nxt]))
             continue
-        code, q = _7bit(data, start)
-        if code == 1:                                          # string
-            n, q = _7bit(data, q)
-            out.append((name, data[q:q + n]))
-        elif code in (0x20, 0x21):                             # byte[] / stream
-            n = struct.unpack_from("<i", data, q)[0]
-            out.append((name, data[q + 4:q + 4 + n]))
-        elif code >= 0x40:                                     # a serialized object (Bitmap and the like)
-            out.append((name, data[q:nxt]))
+        try:                                                   # one damaged entry must not hide the others
+            code, q = _7bit(data, start)
+            if code == 1:                                      # string
+                n, q = _7bit(data, q)
+                out.append((name, data[q:min(q + n, nxt)]))
+            elif code in (0x20, 0x21):                         # byte[] / stream
+                n = struct.unpack_from("<i", data, q)[0]
+                out.append((name, data[q + 4:min(q + 4 + max(n, 0), nxt)]))
+            elif code >= 0x40:                                 # a serialized object (Bitmap and the like)
+                out.append((name, data[q:nxt]))
+        except (IndexError, struct.error, DotNetError):
+            continue
     return out
 
 

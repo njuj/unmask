@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import base64
 import binascii
-import gzip
 import re
 import zlib
 from collections import deque
@@ -35,6 +34,19 @@ BYTE_LIST = re.compile(rb"^\s*(?:0x[0-9a-fA-F]{1,2}|\d{1,3})(?:\s*,\s*(?:0x[0-9a
 
 MAX_DEPTH = 5
 MAX_OUTPUT = 64 * 1024 * 1024
+MAX_NODES = 256                      # blobs examined per search: bounds the breadth-first fan-out
+
+
+def inflate(data: bytes, wbits: int) -> bytes | None:
+    """zlib / gzip / raw deflate, never more than MAX_OUTPUT: a decompression bomb gives None, not 1 GB."""
+    try:
+        d = zlib.decompressobj(wbits)
+        out = d.decompress(data, MAX_OUTPUT)
+    except zlib.error:
+        return None
+    # not at the end: either more than MAX_OUTPUT would come out (a bomb) or the stream is cut short,
+    # which gzip.decompress / zlib.decompress refused before as well
+    return out if d.eof and not d.unconsumed_tail else None
 
 
 @dataclass
@@ -119,15 +131,13 @@ def _candidates(data: bytes):
     """(technique, transformed bytes) for every transform that applies to this blob."""
     head = data[:16]
     if head.startswith(b"\x1f\x8b"):
-        try:
-            yield "gzip", gzip.decompress(data)
-        except (OSError, EOFError, zlib.error):
-            pass
+        out = inflate(data, 16 + zlib.MAX_WBITS)
+        if out is not None:
+            yield "gzip", out
     if len(data) > 2 and data[0] == 0x78 and data[1] in (0x01, 0x5E, 0x9C, 0xDA):
-        try:
-            yield "zlib", zlib.decompress(data)
-        except zlib.error:
-            pass
+        out = inflate(data, zlib.MAX_WBITS)
+        if out is not None:
+            yield "zlib", out
     stripped = data.strip()
     if 24 <= len(stripped) and B64.match(stripped[:4096]) and B64.match(stripped[-4096:]):
         compact = re.sub(rb"\s+", b"", stripped)
@@ -160,7 +170,7 @@ def _candidates(data: bytes):
         try:
             d = zlib.decompressobj(-15)
             out = d.decompress(data, MAX_OUTPUT)
-            if d.eof and len(out) > len(data):
+            if d.eof and not d.unconsumed_tail and len(out) > len(data):
                 yield "raw deflate", out
         except zlib.error:
             pass
@@ -173,7 +183,9 @@ def find(data: bytes, max_depth: int = MAX_DEPTH) -> Found | None:
         return Found(kind, data, [])
     queue = deque([(data, [])])
     seen = {hash(data)}
-    while queue:
+    examined = 0
+    while queue and examined < MAX_NODES:
+        examined += 1
         blob, how = queue.popleft()
         if len(how) >= max_depth:
             continue

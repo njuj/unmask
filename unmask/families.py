@@ -11,7 +11,9 @@ import base64
 import binascii
 import hashlib
 import hmac
+import ipaddress
 import re
+import time
 from dataclasses import dataclass, field
 
 from . import aes
@@ -29,10 +31,41 @@ class Item:
     note: str = ""
 
 
+# How much a finding proves, strongest first. A family is "confirmed" only when the configuration was
+# decrypted by its own scheme and the result checks out cryptographically (HMAC, or padding and text on
+# several independent values); field names and string shapes alone are never more than "high".
+LEVELS = {
+    "confirmed": "verified cryptographically or by an exact structure that cannot occur by chance",
+    "high": "several specific, independent indicators agree",
+    "suspicious": "indicators fit the family, but they could be copied or coincidental",
+    "weak": "a generic keyword or API reference: common in legitimate software too",
+    "informational": "context, not an indicator",
+}
+
+
+@dataclass
+class Evidence:
+    rule: str               # stable rule id, e.g. "xworm.aes-md5-mutex"
+    finding: str            # what was seen
+    location: str           # where in the stage
+    reason: str             # why it matters
+    strength: str           # one of LEVELS
+
+
+@dataclass
+class Technique:
+    id: str                 # MITRE ATT&CK technique id
+    name: str
+    basis: str              # the configuration value that shows the capability is switched on
+
+
 @dataclass
 class Config:
     family: str
     version: str = ""
+    confidence: str = ""                                            # one of LEVELS, for the family attribution
+    evidence: list[Evidence] = field(default_factory=list)
+    techniques: list[Technique] = field(default_factory=list)
     c2: list[tuple[str, str]] = field(default_factory=list)       # (host, port)
     items: list[Item] = field(default_factory=list)
     telegram: tuple[str, str] | None = None                         # (token, chat id)
@@ -57,9 +90,20 @@ def _b64text(value: str) -> str | None:
     return text if text and all(c.isprintable() for c in text) else None
 
 
+def _host_ok(p: str) -> bool:
+    if not HOST.match(p) or FILE_EXT.search(p):
+        return False
+    if re.fullmatch(r"[\d.]+", p):                    # a dotted quad must be a real IPv4 address (no 999.1.1.1)
+        try:
+            ipaddress.IPv4Address(p)
+        except ValueError:
+            return False
+    return True
+
+
 def _hosts(value: str) -> list[str]:
     parts = [p.strip() for p in re.split(r"[,;|\s]+", value) if p.strip()]
-    return parts if parts and all(HOST.match(p) and not FILE_EXT.search(p) for p in parts) else []
+    return parts if parts and all(_host_ok(p) for p in parts) else []
 
 
 def _port(value: str) -> bool:
@@ -78,7 +122,27 @@ NJ_FIELDS = {
 NJ_VERSION = re.compile(r"^(?:0\.\d[\w.]*|im\d+|v?\d\.\d+[a-z]*\s*(?:lime|golden|green|blue|nc)?)$", re.I)
 
 
-def njrat(asm: Assembly) -> Config | None:
+NJ_TECHNIQUES = {   # builder flags that switch a capability on: mapped only when the flag is set
+    "Isu": ("T1547.001", "Registry Run Keys / Startup Folder"),
+    "IsF": ("T1547.001", "Registry Run Keys / Startup Folder"),
+    "usb": ("T1091", "Replication Through Removable Media"),
+    "task": ("T1053.005", "Scheduled Task"),
+}
+
+
+def _nj_accept(named: int, separator, version, strings: dict) -> bool:
+    """A class is njRAT's settings when enough of the builder's own field names survive, or, for renamed
+    builds, when a separator, a version, a host and a port appear together. A separator and a version
+    alone ("://" and "1.0") are common in ordinary code and are not enough."""
+    has_host = any(_hosts(v) or _hosts(_b64text(v) or "") for v in strings.values())
+    has_port = any(_port(v) for v in strings.values())
+    # short names like BD, DR, RG, VN are also what obfuscators produce: names need a C2-shaped value too
+    if named >= 4 and (has_host or has_port) and (separator or version or named >= 5):
+        return True
+    return bool(separator and version and has_host and has_port)
+
+
+def njrat(asm: Assembly, deadline: float | None = None) -> Config | None:
     best = None
     for t in asm.types:
         values = {k: v for k, v in t.values.items() if isinstance(v, (str, int))}
@@ -87,13 +151,24 @@ def njrat(asm: Assembly) -> Config | None:
         separator = next((k for k, v in strings.items() if v and _separator(v)), None)
         version = next((k for k, v in strings.items() if NJ_VERSION.match(v)), None)
         score = named + 3 * bool(separator) + 2 * bool(version)
-        if score >= 5 and (best is None or score > best[0]):
+        if _nj_accept(named, separator, version, strings) and (best is None or score > best[0]):
             best = (score, t, strings, values, separator, version)
     if best is None:
         return None
     _, t, strings, values, separator, version = best
-    renamed = sum(k in NJ_FIELDS for k in values) < 4
+    named = sorted(k for k in values if k in NJ_FIELDS)
+    renamed = len(named) < 4
     cfg = Config("njRAT", location=t.full, renamed=renamed, raw=[v for v in strings.values() if len(v) >= 5])
+    where = f"static constructor of {t.full}"
+    if not renamed:
+        cfg.evidence.append(Evidence("njrat.builder-fields", f"builder field names {', '.join(named)}", where,
+                                     "the njRAT builder writes its settings into fields with exactly these names",
+                                     "high"))
+    if separator:
+        cfg.evidence.append(Evidence("njrat.separator", f"message separator {strings[separator]!r}",
+                                     f"{where}, field {separator}",
+                                     "njRAT splits every message to its C2 with a short punctuation run",
+                                     "suspicious"))
 
     def get(name: str, shape) -> str | None:
         if not renamed and name in strings:
@@ -126,6 +201,15 @@ def njrat(asm: Assembly) -> Config | None:
     if renamed:
         exe = next((v for v in strings.values() if v.lower().endswith(".exe")), None)
         cfg.add("Installed as", exe)
+    else:
+        for name, (tid, tname) in NJ_TECHNIQUES.items():
+            if values.get(name) in (1, True):
+                cfg.techniques.append(Technique(tid, tname, f"builder flag {name} = true ({NJ_FIELDS[name]})"))
+    if cfg.c2:
+        cfg.evidence.append(Evidence("njrat.c2", "C2 " + ", ".join(f"{h}:{p}" for h, p in cfg.c2), where,
+                                     "a host and port stored where njRAT keeps its C2", "suspicious"))
+    # strings, not cryptography: the strongest this layout can be is "high", and only with the builder's names
+    cfg.confidence = "high" if not renamed and cfg.c2 and separator else "suspicious"
     return cfg
 
 
@@ -170,7 +254,7 @@ def _plain(b: bytes | None) -> str | None:
     return s if all(c.isprintable() for c in s) else None
 
 
-def xworm(asm: Assembly) -> Config | None:
+def xworm(asm: Assembly, deadline: float | None = None) -> Config | None:
     for t in asm.types:
         strings = {k: v for k, v in t.values.items() if isinstance(v, str)}
         blobs = {k: b for k, v in strings.items() if (b := _cipher_blob(v)) is not None}
@@ -180,11 +264,21 @@ def xworm(asm: Assembly) -> Config | None:
         plain = [v for k, v in strings.items() if k not in blobs and 4 <= len(v) <= 64]
         extra = [s for s in asm.user_strings if 4 <= len(s) <= 64 and s not in plain]
         for mutex in plain + extra[:200]:
+            _check(deadline)
             key = xworm_key(mutex)
             decrypted = {k: _plain(aes.decrypt_ecb(key, b)) for k, b in blobs.items()}
             good = {k: v for k, v in decrypted.items() if v is not None}
             if len(good) >= max(3, int(0.6 * len(blobs))):
-                return _xworm_config(asm, t, strings, good, mutex)
+                cfg = _xworm_config(asm, t, strings, good, mutex)
+                cfg.confidence = "confirmed"
+                cfg.evidence.insert(0, Evidence(
+                    "xworm.aes-md5-mutex",
+                    f"{len(good)} of {len(blobs)} encrypted values decrypt with AES-256-ECB under "
+                    f"MD5(\"{mutex}\") to valid padding and printable text",
+                    f"static constructor of {t.full}",
+                    "XWorm's own key derivation; a wrong key passes padding and text on three independent "
+                    "values together far less than once in a million tries", "confirmed"))
+                return cfg
     return None
 
 
@@ -195,6 +289,11 @@ def _xworm_config(asm: Assembly, t: TypeInfo, strings: dict, good: dict, mutex: 
     cfg = Config("XWorm", location=t.full, renamed=renamed,
                  key_note=f"AES-256-ECB, key = MD5(mutex \"{mutex}\") as XWorm derives it",
                  raw=[v for v in strings.values() if len(v) >= 8])
+    if renamed:
+        cfg.evidence.append(Evidence("xworm.renamed", "field names do not match the builder's",
+                                     f"static constructor of {t.full}",
+                                     "an obfuscator renamed them; values were labelled by their shape, so labels "
+                                     "(not values) are a best guess", "informational"))
     by_label: dict[str, str] = {}
     if not renamed:
         for k, v in values.items():
@@ -210,6 +309,10 @@ def _xworm_config(asm: Assembly, t: TypeInfo, strings: dict, good: dict, mutex: 
     group = by_label.get("Group / build", "")
     m = re.search(r"XWorm\s*V?\s*(\d+(?:\.\d+)*)", group + " " + " ".join(asm.user_strings), re.I)
     cfg.version = m.group(1) if m else ""
+    if m:
+        cfg.evidence.append(Evidence("xworm.version-string", f"version string {m.group(0)!r}",
+                                     "group field or user strings", "the builder writes it; trivially edited",
+                                     "informational"))
     if hosts.lower().startswith("http"):
         cfg.remote_config.append(hosts)                             # "pastebin mode": the host list lives at a URL
     for h in _hosts(hosts):
@@ -322,7 +425,7 @@ def _async_salts(asm: Assembly, t: TypeInfo):
             yield cand
 
 
-def asyncrat(asm: Assembly) -> Config | None:
+def asyncrat(asm: Assembly, deadline: float | None = None) -> Config | None:
     for t in asm.types:
         strings = {k: v for k, v in t.values.items() if isinstance(v, str)}
         blobs = {k: b for k, v in strings.items() if (b := _async_blob(v)) is not None}
@@ -337,6 +440,7 @@ def asyncrat(asm: Assembly) -> Config | None:
                     if runs >= MAX_KDF:
                         break
                     runs += 1
+                    _check(deadline)
                     ak, hk = async_keys(password.encode("utf-8"), salt)
                     if async_decrypt(ak, hk, probe) is None:
                         continue
@@ -344,8 +448,18 @@ def asyncrat(asm: Assembly) -> Config | None:
                     return _async_config(asm, t, strings, {k: v for k, v in plain.items() if v is not None}, kname, salt)
         hits = {_norm(k) for k in t.values} & set(ASYNC_LABELS)
         if len(hits) >= 6 and ("certificate" in hits or "serversignature" in hits):
-            cfg = Config(_async_family(asm, ""), location=t.full)
+            family, basis = _async_family(asm, "")
+            cfg = Config(family, location=t.full)
             cfg.add("Status", "recognised", "no key and salt pair passed the HMAC check, values left sealed")
+            # names and base64 lengths only: a TLS client with SHA-512 hashes has the same shape. Nothing was
+            # decrypted, so this stays "suspicious" however many values look sealed.
+            cfg.confidence = "suspicious"
+            cfg.evidence.append(Evidence(
+                "asyncrat.settings-fields", f"settings field names {', '.join(sorted(hits))}"
+                + (f" and {len(blobs)} base64 values long enough for the HMAC | IV | AES layout" if blobs else ""),
+                f"static constructor of {t.full}", "the AsyncRAT client's Settings class; not decrypted",
+                cfg.confidence))
+            cfg.evidence.append(basis)
             return cfg
     return None
 
@@ -371,13 +485,25 @@ def _cert_of(v: str) -> str:
     return names[-1] if names else ""
 
 
-def _async_family(asm: Assembly, hint: str) -> str:
-    text = (hint + " " + " ".join(asm.user_strings + asm.names)).lower()
-    if "venom" in text:
-        return "VenomRAT"
-    if "dcrat" in text or "qwqdanchun" in text:
-        return "DcRat"
-    return "AsyncRAT"
+def _async_family(asm: Assembly, settings: str, salt: bytes | None = None) -> tuple[str, Evidence]:
+    """Which fork of the AsyncRAT code base. The forks share the scheme, so the name rests on markers: the
+    builder's own salt (strong), the pinned certificate's name (strong), or a word in the strings (weak)."""
+    salt_family = {b"VenomRATByVenom": "VenomRAT", b"DcRatByqwqdanchun": "DcRat"}.get(salt or b"")
+    text = " ".join(asm.user_strings + asm.names).lower()
+    for marker, family in (("venom", "VenomRAT"), ("dcrat", "DcRat"), ("qwqdanchun", "DcRat")):
+        if family == salt_family:
+            return family, Evidence("asyncrat.fork-salt", f"PBKDF2 salt {salt.decode()!r}", "the HMAC-verified key",
+                                    f"the salt {family}'s builder ships with", "confirmed")
+        if marker in settings.lower():
+            return family, Evidence("asyncrat.fork-settings", f"decrypted settings name it: {settings.strip()!r}",
+                                    "certificate CN and version values", "the builder names its server certificate "
+                                    "and version after itself; an operator can change them", "high")
+        if marker in text:
+            return family, Evidence("asyncrat.fork-keyword", f"the word {marker!r} in the assembly's strings",
+                                    "#US / #Strings heaps", "a name in the strings, easily copied or removed", "weak")
+    return "AsyncRAT", Evidence("asyncrat.fork-default", "no DcRat or VenomRAT marker", "whole assembly",
+                                "the AsyncRAT scheme with no fork marker: AsyncRAT or an unlabelled fork",
+                                "informational")
 
 
 def _async_shape(s: str, seen: dict) -> str | None:
@@ -413,7 +539,7 @@ def _async_config(asm: Assembly, t: TypeInfo, strings: dict, plain: dict, kname:
         label = _async_shape(v, by_label) if renamed else ASYNC_LABELS.get(_norm(k))
         if label and label not in ("Server signature", "Master key", "Server certificate"):
             by_label.setdefault(label, v)
-    family = _async_family(asm, cert_cn + " " + by_label.get("Version", ""))
+    family, basis = _async_family(asm, cert_cn + " " + by_label.get("Version", ""), salt)
     salt_name = (SALT_NAMES[ASYNC_SALTS.index(salt)] if salt in ASYNC_SALTS
                  else f"salt found in the sample {salt[:24].decode('latin-1')!r}")
     cfg = Config(family, location=t.full, renamed=renamed,
@@ -433,15 +559,37 @@ def _async_config(asm: Assembly, t: TypeInfo, strings: dict, plain: dict, kname:
             cfg.add(label, v)
     if cert_cn:
         cfg.add("Server certificate", f"CN={cert_cn}", "pinned in the client, the C2 presents it: hunt for it")
+    cfg.confidence = "confirmed"
+    cfg.evidence += [
+        Evidence("asyncrat.hmac-pbkdf2", f"{len(plain)} values pass HMAC-SHA256 and decrypt with AES-256-CBC, keys = "
+                 f"PBKDF2-SHA1(field {kname}, {salt_name}, 50,000)", f"static constructor of {t.full}",
+                 "the AsyncRAT code base's own scheme; a wrong key or salt cannot pass a 256-bit HMAC", "confirmed"),
+        basis]
+    if renamed:
+        cfg.evidence.append(Evidence("asyncrat.renamed", "field names do not match the builder's",
+                                     f"static constructor of {t.full}",
+                                     "values were labelled by their shape, so labels (not values) are a best guess",
+                                     "informational"))
     return cfg
 
 
 EXTRACTORS = [xworm, njrat, asyncrat]
 
 
-def extract(asm: Assembly) -> Config | None:
+class OutOfTime(Exception):
+    """The deadline passed during a key search; the configuration may be there but was not reached."""
+
+
+def _check(deadline: float | None) -> None:
+    if deadline is not None and time.monotonic() >= deadline:
+        raise OutOfTime
+
+
+def extract(asm: Assembly, deadline: float | None = None) -> Config | None:
+    """The configuration, or None. Raises OutOfTime when `deadline` (time.monotonic()) passes during a
+    key search: PBKDF2 and AES trials are the expensive part, and a forged assembly can multiply them."""
     for fn in EXTRACTORS:
-        cfg = fn(asm)
+        cfg = fn(asm, deadline)
         if cfg:
             return cfg
     return None

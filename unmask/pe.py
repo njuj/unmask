@@ -51,6 +51,7 @@ class PE:
     dirs: list[tuple[int, int]]
     overlay_offset: int
     resources: list[Resource] = field(default_factory=list)
+    resources_skipped: int = 0     # entries past the "no more bytes than the file" bound (a forged table)
 
     @property
     def is_dll(self) -> bool:
@@ -127,6 +128,8 @@ def _resources(pe: PE, base_rva: int) -> list[Resource]:
     if base is None:
         return []
     data, out, seen = pe.data, [], set()
+    budget = [len(data)]          # forged overlapping leaves: never copy more than the file holds
+    leaves: set[tuple[int, int]] = set()
 
     def label(off_name: int, is_name: bool) -> str:
         if not is_name:
@@ -148,10 +151,19 @@ def _resources(pe: PE, base_rva: int) -> list[Resource]:
                 walk(target & 0x7FFFFFFF, path + [key], depth + 1)
             else:
                 rva, size = _u("<II", data, base + target)
+                if len(out) >= 4096:
+                    return
+                if (rva, size) in leaves:                     # many leaves naming one blob: read it once
+                    continue
+                leaves.add((rva, size))
+                if size > budget[0]:                          # skip, do not stop: the real ones may follow
+                    pe.resources_skipped += 1
+                    continue
                 try:
                     blob = pe.read(rva, size)
                 except PEError:
                     continue
+                budget[0] -= size
                 kind = path[0] if path else "?"
                 kind = RT_NAMES.get(int(kind), kind) if kind.isdigit() else kind
                 out.append(Resource(kind, path[1] if len(path) > 1 else "?", int(key) if key.isdigit() else 0, blob))
