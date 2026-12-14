@@ -11,7 +11,9 @@
   bytes than the file holds" bound applies to PE resources, .NET manifest resources and static arrays;
   a skipped entry marks the analysis incomplete, and a damaged entry no longer hides the ones after it.
 - Embedded executables were each sliced to the end of the carrier (8 headers in a 60 MB file held 2.9 GB);
-  each is now cut to the end of its own sections.
+  each now reaches the next embedded header or the end of its own sections, whichever is further, so
+  together they never exceed the carrier. Finding them copied the rest of the file for every "MZ"
+  (a 60 MB file took 117 s); the header is now checked in place (0.7 s).
 - Memory across a batch: each file's stages are released before the next file is read, and a file is
   read with a buffer of its own size rather than the 200 MB limit.
 - Terminal injection: a ZIP member name could carry escape sequences (rename the terminal, hide a line
@@ -24,7 +26,7 @@
 - RDAP answers are read with a size bound and parsed defensively; no lookup for private or
   documentation addresses.
 - Per-sample limits: 1 GB held across stages, 256 blobs per search, a `--timeout` (300 s, also checked
-  between key trials: forged AsyncRAT-shaped classes cost about one second of PBKDF2 each), 200 ZIP
+  between key trials: a forged AsyncRAT-shaped class cost about one second of PBKDF2 trials), 200 ZIP
   members. Hitting one is reported as an incomplete analysis.
 
 ### Detection
@@ -37,6 +39,17 @@
   `evidence` records (rule, finding, location, reason, strength); the report ends with an assessment
   that keeps verdict, basis and limitations apart.
 - ATT&CK techniques from njRAT builder flags that are switched on; script keyword matches are labelled weak.
+
+### Known limitations
+- One PBKDF2 run (50,000 rounds) or one decode step is not interrupted: `--timeout` is checked between
+  them, so the run ends after the step in progress (one PBKDF2 run or a 64 MB inflate took about
+  0.1 s on a desktop CPU).
+- Memory used while searching one blob for the next layer (at most 256 candidates of up to 64 MB) is
+  bounded by those caps but not counted in the 1 GB per-sample total.
+- The STIX bundle was checked against the 2.1 specification by tests, not by the official
+  `stix2-validator` (a third-party package; unmask has no dependencies).
+- Forged .NET tables in the tests are synthetic (hand-built metadata), not compiled assemblies or
+  real samples.
 
 ### Output
 - JSON `schema_version: 2`, additive only: `case`, `assessment`, `parent_sha256`, per-config confidence,

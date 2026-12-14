@@ -146,10 +146,12 @@ rest of a batch.
   cannot break the rule.
 * **STIX 2.1** (`--stix`): a subset, not the whole standard: `malware`, `indicator` (domain, IPv4/IPv6, URL
   and file SHA-256 patterns) and `indicates` relationships. Private, loopback and documentation addresses,
-  and reserved names (`example.com`, `.test`, `.local`, `.invalid`, `.localhost`, `home.arpa`), are left out: shared as indicators they would make others block their own networks. Ids are UUIDv5 of
+  and reserved names (`example.com`, `.test`, `.local`, `.invalid`, `.localhost`, `home.arpa`), are left
+  out: shared as indicators they would make others block their own networks. Ids are UUIDv5 of
   the content, so the same sample gives the same ids (STIX recommends v4 for these objects; v5 is a
   deliberate choice for deduplication). unmask's confidence word is kept as `x_unmask_confidence`, not
-  turned into a number.
+  turned into a number. The bundle is checked against the specification by the tests, not by the
+  official `stix2-validator`.
 
 Telegram bot tokens are credentials for someone else's account: every output shows the bot ID (what
 Telegram's abuse desk needs) and `<redacted>` for the secret, unless `--show-secrets` is given.
@@ -180,9 +182,13 @@ Telegram's abuse desk needs) and `<redacted>` for the secret, unless `--show-sec
   `.resources` entries) never yield more bytes than the file holds, whatever their counts say: an entry
   named twice is read once, and an entry past that bound is skipped (not the ones after it) and noted
   on the stage as a forged table, which also marks the analysis incomplete. An executable embedded in
-  another is cut to the end of its own last section, so eight of them cannot copy the carrier eight times.
+  another reaches the next embedded header or the end of its own sections, whichever is further, so
+  eight of them cannot copy the carrier eight times.
   There is no compression-*ratio* limit on purpose: malware is often padded with hundreds of MB of zeros,
   so the absolute size limit is what keeps memory bounded.
+* **Known limits of the limits.** One PBKDF2 run or decode step is not interrupted, so a run ends after the
+  step in progress (about 0.1 s each on a desktop CPU). Memory used while searching one blob (at most 256 candidates of up to 64 MB)
+  is bounded by those caps but not counted in the 1 GB total.
 * **Terminal safety.** Names and values from a sample are printed with control characters and bidi
   overrides escaped (`\x1b`, `\u202e`), so a sample cannot move the cursor, hide a line, rename the
   terminal or reverse a file name; the same applies to every line of the IOC list.
@@ -236,7 +242,10 @@ gzip / zlib bombs, truncated and forged `.resources` files, PE and .NET resource
 entries at one blob, ZIPs nested 30 deep, path-traversal member names with `--dump`, links and FIFOs in the
 input, the time and memory limits, terminal escapes and newlines in names, YARA escaping, token redaction,
 benign classes and text full of scary words (which must not give a family), the confidence and evidence of
-every sample, the JSON schema 1 fields, the STIX bundle, and malformed RDAP answers (no network).
+every sample, the JSON schema 1 fields, the STIX bundle, and malformed RDAP answers (no network). Forged
+`.resources` entries, manifest resources and static arrays (duplicate, invalid, overlapping and oversized),
+embedded executables, a benign AsyncRAT-shaped settings class and the deadline during key search are
+covered too; the forged .NET tables are hand-built metadata, not compiled assemblies or real samples.
 
 Loader-shaped script fixtures are deliberately not kept here: antivirus engines quarantine them, and a
 test suite should not ship a working loader. Script peeling is covered by unwrap's own tests.
