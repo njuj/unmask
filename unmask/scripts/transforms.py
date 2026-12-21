@@ -25,6 +25,8 @@ from .literals import (JS_STR, PS_ANY_STR, PS_SINGLE, PS_STR, VBS_STR, js_render
                        vbs_render, vbs_value)
 
 MAX_INFLATED = 50 * 1024 * 1024        # decompression-bomb guard
+MAX_TEXT = 20 * 1024 * 1024            # no fold or decoder may build a layer larger than this
+REGEX_WORK = 2 * 10**9                 # pattern length x subject length allowed for one regex fold
 NUM = r"(?:0x[0-9a-fA-F]+|\d+)"
 NUMS = NUM + r"(?:\s*,\s*" + NUM + r")*"
 
@@ -48,8 +50,106 @@ class Decoded:
 # ── helpers ───────────────────────────────────────────────────────────────────
 
 
+class TooBig(Exception):
+    """A fold would build more than MAX_TEXT: the engine keeps the layer as it was before that rule."""
+
+
+def _room(size: int) -> None:
+    if size > MAX_TEXT:
+        raise TooBig(f"a fold would grow the layer past {MAX_TEXT // 2**20} MB")
+
+
 def _int(s: str) -> int:
     return int(s, 16) if s.lower().startswith("0x") else int(s)
+
+
+def _num(s: str) -> int | None:
+    """A number written in the script, or None when Python refuses it (a decimal of over 4,300 digits)."""
+    try:
+        return _int(s)
+    except ValueError:
+        return None
+
+
+_QUANT = re.compile(r"(?:[*+?]|\{[\d,]*\})[?+]?")
+
+
+def _linear_regex(p: str) -> bool:
+    """True when Python's backtracking engine runs this pattern in linear time on any subject: no
+    backreference, lookaround, quantified group or alternation inside a group, and a quantifier other
+    than {n} only as the last item of a top-level alternative. -replace / .replace(/re/) patterns come
+    from the script, and `(a+)+$` or `a*a*a*b` would otherwise hang the run."""
+    i, depth, prev, locked = 0, 0, "", False
+    while i < len(p):
+        c, q = p[i], _QUANT.match(p, i)
+        if locked and c != "|":
+            return False                                 # something after an open-ended quantifier
+        if q and (c != "{" or re.fullmatch(r"\{\d*(?:,\d*)?\}[?+]?", q.group(0))):
+            if prev != "atom":
+                return False                             # on a group, on nothing or on another quantifier
+            if not re.fullmatch(r"\{\d+\}[?+]?", q.group(0)):
+                if depth:
+                    return False
+                locked = True
+            i, prev = q.end(), "quant"
+            continue
+        if c == "\\":
+            if p[i + 1:i + 2] in tuple("123456789kgG"):
+                return False                             # backreference
+            i, prev = i + 2, "atom"
+        elif c == "[":
+            j = i + 1 + (p[i + 1:i + 2] == "^")
+            j += p[j:j + 1] == "]"
+            while j < len(p) and p[j] != "]":
+                j += 2 if p[j] == "\\" else 1
+            i, prev = j + 1, "atom"
+        elif c == "(":
+            g = re.match(r"\((?:\?(?::|P<\w+>|[aiLmsux-]+([:)])))?", p[i:i + 64])
+            if p[i + 1:i + 2] == "?" and g.end() == 1:
+                return False                             # lookaround, .NET named group, backreference, comment
+            if g.group(1) == ")":
+                i, prev = i + g.end(), ""                # (?i): flags, not a group
+                continue
+            depth, i, prev = depth + 1, i + g.end(), "open"
+        elif c == ")":
+            depth, i, prev = depth - 1, i + 1, "group"
+        elif c == "|":
+            if depth:
+                return False
+            i, prev, locked = i + 1, "alt", False
+        else:
+            i, prev = i + 1, "atom"
+    return True
+
+
+def _regex_ok(pattern: str, subject: str) -> bool:
+    # the cost cap holds for plain text too: -replace ignores case, and Python has no fast search for that;
+    # a repeat count costs that many steps at every start position, and Python refuses one past 2**32
+    counts = re.findall(r"\d+", " ".join(re.findall(r"\{[\d,]*\}", pattern)))
+    if any(len(n) > 9 for n in counts):
+        return False
+    width = len(pattern) + sum(map(int, counts))
+    return _linear_regex(pattern) and width * len(subject) <= REGEX_WORK
+
+
+def _bounded_sub(rx: re.Pattern, repl: str, subject: str, count: int = 0) -> str:
+    """rx.sub(repl, subject), refusing (TooBig) before the result outgrows MAX_TEXT. A group lies inside its
+    match (lookarounds are refused by _linear_regex), so one expansion is at most repl + refs x match."""
+    refs = len(re.findall(r"\\\d|\\g<", repl))
+    size = len(subject)
+
+    def grow(m):
+        nonlocal size
+        size += len(repl) + refs * (m.end() - m.start()) - (m.end() - m.start())
+        _room(size)
+        return m.expand(repl)
+    return rx.sub(grow, subject, count=count)
+
+
+def _bounded_replace(src: str, old: str, new: str, count: int = -1) -> str:
+    n = src.count(old) if count < 0 else min(count, src.count(old))
+    _room(len(src) + n * (len(new) - len(old)))
+    return src.replace(old, new, count)
 
 
 def _chars(nums: str) -> str | None:
@@ -151,7 +251,7 @@ def _safe(rx: re.Pattern, repl, text: str, lit: re.Pattern | None) -> tuple[str,
     """rx.subn, except matches that start or end strictly inside a string literal are skipped."""
     spans = _spans(text, lit)
     starts = _starts(spans)
-    out, pos, at, n = [], 0, 0, 0
+    out, pos, at, n, size = [], 0, 0, 0, len(text)
     while at <= len(text):
         m = rx.search(text, at)
         if not m:
@@ -164,6 +264,8 @@ def _safe(rx: re.Pattern, repl, text: str, lit: re.Pattern | None) -> tuple[str,
             at = m.start() + 1
             continue
         new = repl(m)
+        size += len(new) - (m.end() - m.start())
+        _room(size)
         out += [text[pos:m.start()], new]
         n += new != m.group(0)
         pos = at = m.end()
@@ -231,6 +333,7 @@ _ASSIGN = re.compile(r"\$(\w+)\s*=\s*(" + PS_STR + r")\s*(;|\r?\n|$)", re.I)
 
 _ASSIGN_TARGET = re.compile(r"\$(\w+)\s*[+\-*/]?=(?!=)")
 _VAR_USE = re.compile(r"\$(\w+)\b(?!\s*[+\-*/]?=(?!=))")
+_VAR_REF = re.compile(r"(?:\$\{?|:)(\w+)")
 MAX_GROWTH = 1 << 20          # propagating one variable may not grow a layer by more than 1 MB
 
 
@@ -256,11 +359,13 @@ def ps_vars(t):
             if count[k] and (count[k] == 1 or len(m.group(2)) * count[k] <= MAX_GROWTH)}
     if not live:
         return t, 0
-    edits = [(u.start(), u.end(), live[u.group(1).lower()].group(2)) for u in uses if u.group(1).lower() in live]
+    values = {k: m.group(2) for k, m in live.items()}    # one string per variable: .group() copies on every call
+    edits = [(u.start(), u.end(), values[u.group(1).lower()]) for u in uses if u.group(1).lower() in live]
+    refs = Counter(r.group(1).lower() for r in _VAR_REF.finditer(t))     # one pass, not one per variable
     for name, m in live.items():
-        refs = len(re.findall(r"(?:\$\{?|:)" + re.escape(name) + r"\b", t, re.I))
-        if refs == 1 + count[name]:                      # the assignment and the uses we replace: now dead
+        if refs[name] == 1 + count[name]:                # the assignment and the uses we replace: now dead
             edits.append((m.start(), m.end(), ""))
+    _room(len(t) + sum(len(new) - (end - start) for start, end, new in edits))
     out, pos = [], 0
     for start, end, new in sorted(edits):
         out += [t[pos:start], new]
@@ -279,8 +384,10 @@ def ps_format(t):
         if re.search(r"\{\d+[,:][^}]*\}", fmt):
             return m.group(0)                            # alignment / format specifiers: leave alone
         args = [ps_value(a) for a in re.findall(PS_STR, m.group(2))]
-        if any(int(i) >= len(args) for i in re.findall(r"\{(\d+)\}", fmt)):
+        refs = [_num(i) for i in re.findall(r"\{(\d+)\}", fmt)]
+        if any(i is None or i >= len(args) for i in refs):
             return m.group(0)
+        _room(len(fmt) + sum(len(args[i]) for i in refs))
         out = re.sub(r"\{(\d+)\}", lambda s: args[int(s.group(1))], fmt)
         return ps_render(out.replace("{{", "{").replace("}}", "}"))
     return _safe(_FORMAT, r, t, _PS_LIT)
@@ -329,6 +436,7 @@ def ps_char_arrays(t):
             if chars is None:
                 return m.group(0)
             sep = ps_value(m.group(sep_group)) if sep_group else ""
+            _room(len(chars) * (1 + len(sep)))
             return ps_render(sep.join(chars))
         t, n = _safe(rx, r, t, _PS_LIT)
         total += n
@@ -346,7 +454,9 @@ def ps_join(t):
     for rx, has_sep in _JOIN_LIST:
         def r(m):
             items = [ps_value(x) for x in re.findall(PS_STR, m.group(1))]
-            return ps_render((ps_value(m.group(2)) if has_sep else "").join(items))
+            sep = ps_value(m.group(2)) if has_sep else ""
+            _room(sum(map(len, items)) + len(sep) * len(items))
+            return ps_render(sep.join(items))
         t, n = _safe(rx, r, t, _PS_LIT)
         total += n
     return t, total
@@ -368,7 +478,8 @@ def ps_reverse(t):
             value = ps_value(m.group(1))
             bound = m.group(2)
             if bound.isdigit():
-                return ps_render(value[::-1][:int(bound)])
+                n = _num(bound)
+                return m.group(0) if n is None else ps_render(value[::-1][:n])
             lit = re.search(PS_STR, bound)
             if lit and ps_value(lit.group(0)) != value:
                 return m.group(0)                        # the length of some other string: not a plain reverse
@@ -387,14 +498,21 @@ def ps_replace(t):
         src, pattern = ps_value(m.group(1)), ps_value(m.group(3))
         repl = ps_value(m.group(4)) if m.group(4) else ""
         repl = re.sub(r"\$(\d+)", r"\\\1", repl.replace("\\", "\\\\"))
+        if not _regex_ok(pattern, src):
+            return m.group(0)
         try:
-            out = re.sub(pattern, repl, src, flags=0 if m.group(2).lower() == "c" else re.I)
+            out = _bounded_sub(re.compile(pattern, 0 if m.group(2).lower() == "c" else re.I), repl, src)
         except (re.error, IndexError):
             return m.group(0)
         return ps_render(out)
+
+    def method(m):
+        old = ps_value(m.group(2))
+        if not old:
+            return m.group(0)                            # .NET throws on an empty oldValue: nothing to fold
+        return ps_render(_bounded_replace(ps_value(m.group(1)), old, ps_value(m.group(3))))
     t, n1 = _safe(_REPLACE_OP, op, t, _PS_LIT)
-    t, n2 = _safe(_REPLACE_METHOD, lambda m: ps_render(ps_value(m.group(1)).replace(ps_value(m.group(2)),
-                                                                                  ps_value(m.group(3)))), t, _PS_LIT)
+    t, n2 = _safe(_REPLACE_METHOD, method, t, _PS_LIT)
     return t, n1 + n2
 
 
@@ -445,7 +563,10 @@ def ps_index(t):
     def r(m):
         value, out = ps_value(m.group(1)), []
         for raw in re.findall(r"-?" + NUM, m.group(2)):
-            i = -_int(raw[1:]) if raw.startswith("-") else _int(raw)
+            i = _num(raw.lstrip("-"))
+            if i is None:
+                return m.group(0)
+            i = -i if raw.startswith("-") else i
             if not -len(value) <= i < len(value):
                 return m.group(0)
             out.append(value[i])
@@ -506,16 +627,22 @@ def js_concat(t):
                  _JS_LIT)
 
 
-_JS_ESCAPED = re.compile(r"(?:'(?:[^'\\\n]|\\.)*\\(?:x[0-9a-fA-F]{2}|u[0-9a-fA-F{])(?:[^'\\\n]|\\.)*'|"
-                         r"\"(?:[^\"\\\n]|\\.)*\\(?:x[0-9a-fA-F]{2}|u[0-9a-fA-F{])(?:[^\"\\\n]|\\.)*\")")
+_JS_HEX_ESCAPE = re.compile(r"x[0-9a-fA-F]{2}|u[0-9a-fA-F{]")
+
+
+def _has_hex_escape(lit: str) -> bool:
+    # one pass over the escapes, \\ included: a single regex tried every split of an unclosed literal, O(n^2)
+    return any(_JS_HEX_ESCAPE.match(lit, e.start() + 1) for e in re.finditer(r"\\.", lit, re.S))
 
 
 def js_escapes(t):
     """'\\x49\\x45\\x58' -> 'IEX': literals spelled with hex/unicode escapes."""
     def r(m):
+        if not _has_hex_escape(m.group(0)):
+            return m.group(0)
         value = js_value(m.group(0))
         return js_render(value) if printable_ratio(value) > 0.95 else m.group(0)
-    return _safe(_JS_ESCAPED, r, t, _JS_LIT)
+    return _safe(_JS_LIT, r, t, _JS_LIT)
 
 
 _JS_REVERSE = re.compile(r"(" + JS_STR + r")\.split\(\s*(?:''|\"\")\s*\)\.reverse\(\)\.join\(\s*(?:''|\"\")\s*\)")
@@ -530,18 +657,21 @@ def js_strings(t):
         src, old, new = js_value(m.group(1)), js_value(m.group(3)), js_value(m.group(4))
         if "$" in new:
             return m.group(0)
-        return js_render(src.replace(old, new) if m.group(2) == "replaceAll" else src.replace(old, new, 1))
+        return js_render(_bounded_replace(src, old, new, -1 if m.group(2) == "replaceAll" else 1))
     t, n2 = _safe(_JS_REPLACE_STR, plain, t, _JS_LIT)
 
     def regex(m):
         new = js_value(m.group(4))
         if "$" in new or set(m.group(3)) - set("gimsuy"):
             return m.group(0)
+        src = js_value(m.group(1))
+        if not _regex_ok(m.group(2), src):
+            return m.group(0)
         try:
             rx = re.compile(m.group(2), re.I if "i" in m.group(3) else 0)
         except re.error:
             return m.group(0)
-        return js_render(rx.sub(new.replace("\\", "\\\\"), js_value(m.group(1)), count=0 if "g" in m.group(3) else 1))
+        return js_render(_bounded_sub(rx, new.replace("\\", "\\\\"), src, count=0 if "g" in m.group(3) else 1))
     t, n3 = _safe(_JS_REPLACE_RE, regex, t, _JS_LIT)
     return t, n1 + n2 + n3
 
@@ -574,6 +704,10 @@ _VBS_CONSTANTS = {"crlf": "\r\n", "newline": "\r\n", "lf": "\n", "cr": "\r", "ta
 _VBS_CONST = re.compile(r"\bvb(crlf|newline|lf|cr|tab|nullchar)\b", re.I)
 
 
+def _vbs_replace(src: str, old: str, new: str) -> str:
+    return _bounded_replace(src, old, new) if old else src      # VBScript: an empty find returns the string as is
+
+
 _VBS_CONCAT = re.compile(VBS_STR + r"(?:\s*[&+]\s*" + VBS_STR + r")+")
 _VBS_REVERSE = re.compile(r"\bStrReverse\(\s*(" + VBS_STR + r")\s*\)", re.I)
 _VBS_REPLACE = re.compile(r"\bReplace\(\s*(" + VBS_STR + r")\s*,\s*(" + VBS_STR + r")\s*,\s*(" + VBS_STR + r")\s*\)", re.I)
@@ -584,9 +718,7 @@ def vbs_strings(t):
     t, n1 = _safe(_VBS_CONCAT, lambda m: vbs_render("".join(vbs_value(x) for x in re.findall(VBS_STR, m.group(0)))),
                    t, _VBS_LIT)
     t, n2 = _safe(_VBS_REVERSE, lambda m: vbs_render(vbs_value(m.group(1))[::-1]), t, _VBS_LIT)
-    t, n3 = _safe(_VBS_REPLACE, lambda m: vbs_render(vbs_value(m.group(1)).replace(vbs_value(m.group(2)),
-                                                                                   vbs_value(m.group(3)))),
-                   t, _VBS_LIT)
+    t, n3 = _safe(_VBS_REPLACE, lambda m: vbs_render(_vbs_replace(*map(vbs_value, m.group(1, 2, 3)))), t, _VBS_LIT)
     t, n4 = _safe(_VBS_PARENS, lambda m: m.group(1), t, _VBS_LIT)
     return t, n1 + n2 + n3 + n4
 
@@ -607,13 +739,14 @@ def _substring(value: str, spec: str | None) -> str | None:
     m = re.fullmatch(r"~\s*(-?\d+)\s*(?:,\s*(-?\d+))?", spec)
     if not m:
         return None
-    start, length = int(m.group(1)), m.group(2)
+    start, length = _num(m.group(1)), m.group(2) and _num(m.group(2))
+    if start is None or (m.group(2) and length is None):
+        return None
     if start < 0:
         start = max(len(value) + start, 0)
     rest = value[start:]
     if length is None:
         return rest
-    length = int(length)
     return rest[:length] if length >= 0 else rest[:length or None]
 
 
@@ -629,15 +762,17 @@ def bat_vars(t):
     if not single:
         return t, 0
 
-    total = 0
+    total, size = 0, len(t)
 
     def r(m):
-        nonlocal total
+        nonlocal total, size
         name = m.group(1).lower()
         out = _substring(single[name], m.group(2)) if name in single else None
         if out is None:
             return m.group(0)
         total += 1
+        size += len(out) - (m.end() - m.start())
+        _room(size)
         return out
     # leave the `set` statements themselves alone, expand only the uses
     use = re.compile(r"[%!]([A-Za-z_]\w*)(?::(~[^%!]*))?[%!]")
@@ -752,8 +887,8 @@ def dec_xor(t):
     if not k or not m:
         return None
     data = b64decode(ps_value(m.group(1)))
-    key = _int(k.group(1))
-    if data is None or not 0 <= key <= 255:
+    key = _num(k.group(1))
+    if data is None or key is None or not 0 <= key <= 255:
         return None
     text = as_text(bytes(b ^ key for b in data))
     if text is None:
@@ -793,7 +928,9 @@ def dec_iex_literal(t):
     return None
 
 
-_PACKER = re.compile(r"(?s)eval\(function\(p,a,c,k,e,[dr]\)\{.*?\}\(\s*(" + JS_STR + r")\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*("
+# the unpacker's body never holds another packer header: stopping there keeps many unclosed headers linear
+_PACKER = re.compile(r"(?s)eval\(function\(p,a,c,k,e,[dr]\)\{(?:(?!eval\(function\(p,a,c,k,e,).)*?\}\(\s*("
+                     + JS_STR + r")\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*("
                      + JS_STR + r")\.split\(\s*['\"]\|['\"]\s*\)")
 
 
@@ -817,11 +954,18 @@ def dec_packer(t):
     m = _search(_PACKER, t, _JS_LIT)
     if not m:
         return None
-    payload, radix, words = js_value(m.group(1)), int(m.group(2)), js_value(m.group(4)).split("|")
+    payload, radix, words = js_value(m.group(1)), _num(m.group(2)), js_value(m.group(4)).split("|")
+    if radix is None:
+        return None
+    size = len(payload)
 
     def lookup(w):
+        nonlocal size
         i = _base_n(w.group(0), radix)
-        return words[i] if i is not None and i < len(words) and words[i] else w.group(0)
+        out = words[i] if i is not None and i < len(words) and words[i] else w.group(0)
+        size += len(out) - len(w.group(0))
+        _room(size)
+        return out
     return Decoded("packer", f"p,a,c,k,e,d packer (radix {radix}, {len(words)} words)",
                    re.sub(r"\b\w+\b", lookup, payload), language="javascript")
 

@@ -13,7 +13,8 @@ TLDS = set("com net org io co info biz xyz top club online site me us uk de fr n
 
 URL = re.compile(r"\b(?:https?|ftp)://[^\s\"'<>()\[\]{}|\\^`,;]+", re.I)
 IPV4 = re.compile(r"\b(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\b")
-EMAIL = re.compile(r"\b[\w.+-]+@((?:[a-z0-9-]+\.)+[a-z]{2,24})\b", re.I)
+# the local part is at most 64 characters (RFC 5321); unbounded, a long run without an @ costs O(n^2)
+EMAIL = re.compile(r"\b[\w.+-]{1,64}@((?:[a-z0-9-]+\.)+[a-z]{2,24})\b", re.I)
 DOMAIN = re.compile(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+([a-z]{2,24})", re.I)
 WINPATH = re.compile(r"(?:\b[a-zA-Z]:|%\w+%|\$env:\w+)\\(?:[^\\/:*?\"<>|\r\n']+\\)*[^\\/:*?\"<>|\s'\";)]+")
 REGISTRY = re.compile(r"\b(?:HKEY_(?:LOCAL_MACHINE|CURRENT_USER|CLASSES_ROOT|USERS)|HK(?:LM|CU|CR|U)):?\\[\w\\. {}-]*[\w}]",
@@ -24,7 +25,9 @@ BEHAVIOURS = [
     (r"downloadstring|downloadfile|downloaddata|invoke-webrequest|\biwr\b|invoke-restmethod|start-bitstransfer|"
      r"net\.webclient|msxml2\.(?:server)?xmlhttp|winhttp\.winhttprequest|urldownloadtofile|\bcurl(?:\.exe)?\s|\bwget\s",
      "T1105", "downloads content from the network"),
-    (r"\biex\b|invoke-expression|\beval\s*\(|\bexecute(?:global)?\b|new\s+function\s*\(|\.invoke\(\)",
+    (r"\biex\b|invoke-expression|\beval\s*\(|(?:(?m:^)|:|\bthen\b|\belse\b|\bcall\b)\s*execute(?:global)?"
+     r"(?:\s*[(\"]|\s+[\w.]+\s*(?:(?m:$)|[:&'(]))|"
+     r"new\s+function\s*\(|\.invoke\(\)",
      "T1059", "executes code it built at run time"),
     (r"frombase64string|\batob\(|-decode\b", "T1140", "decodes data at run time"),
     (r"reflection\.assembly\]::load|assembly\]::load\(|\bassembly\.load\(", "T1620", "loads a .NET assembly from memory"),
@@ -35,12 +38,12 @@ BEHAVIOURS = [
     (r"new-service|\bsc(?:\.exe)?\s+create|schtasks(?:\.exe)?\s+/create|register-scheduledtask",
      "T1543.003 / T1053.005", "installs a service or scheduled task"),
     (r"currentversion\\run", "T1547.001", "writes an autorun registry key"),
-    (r"-w(?:indowstyle)?\s+hidden|-windowstyle\s+1\b|\.run\([^)]*,\s*0\s*[,)]", "T1564.003", "hides its window"),
+    (r"-w(?:indowstyle)?\s+hidden|-windowstyle\s+1\b|\.run\([^()]*,\s*0\s*[,)]", "T1564.003", "hides its window"),
     (r"wscript\.shell|shell\.application|\bshellexecute|start-process|\bcmd(?:\.exe)?\s+/c", "T1059",
      "starts another program or shell"),
     (r"\b(?:certutil|bitsadmin|mshta|regsvr32|rundll32|wmic)(?:\.exe)?\b", "T1218", "uses a living-off-the-land binary"),
     (r"vssadmin(?:\.exe)?\s+delete|shadowcopy\s+delete|recoveryenabled\s+no", "T1490", "destroys shadow copies / recovery"),
-    (r"\bnet1?(?:\.exe)?\s+(?:user|localgroup)\b[^\n]*/add", "T1136 / T1098", "creates or promotes an account"),
+    (r"\bnet1?(?:\.exe)?\s+(?:user|localgroup)\b[^\n]{0,300}/add", "T1136 / T1098", "creates or promotes an account"),
     (r"convertto-securestring|get-credential|sekur[l]sa::|lsadu[m]p::", "T1003", "handles credentials"),
     (r"uploadstring|uploaddata|uploadfile|-method\s+post", "T1041", "sends data out"),
     (r"\bwhoami\b|\bsysteminfo\b|get-ciminstance|get-wmiobject|\bipconfig\b|win32_operatingsystem", "T1082",
@@ -119,14 +122,20 @@ def _evidence(text: str, m: re.Match) -> str:
     return ("..." if lo > start else "") + window + ("..." if lo + EVIDENCE < end else "")
 
 
-def behaviours(texts: list[str]) -> list[tuple[str, str, str]]:
-    """(technique, description, evidence) for every behaviour seen in any layer."""
+def located_behaviours(texts: list[str]) -> list[tuple[str, str, str, int]]:
+    """(technique, description, evidence, index of the layer it was seen in) for every behaviour. These are
+    keyword matches: weak evidence, since legitimate scripts use the same commands."""
     found = []
     for pattern, technique, description in BEHAVIOURS:
         rx = re.compile(pattern, re.I)
-        for text in reversed(texts):                      # prefer evidence from the most decoded layer
-            m = rx.search(text)
+        for index in range(len(texts) - 1, -1, -1):      # prefer evidence from the most decoded layer
+            m = rx.search(texts[index])
             if m:
-                found.append((technique, description, _evidence(text, m)))
+                found.append((technique, description, _evidence(texts[index], m), index))
                 break
     return found
+
+
+def behaviours(texts: list[str]) -> list[tuple[str, str, str]]:
+    """(technique, description, evidence) for every behaviour seen in any layer."""
+    return [b[:3] for b in located_behaviours(texts)]

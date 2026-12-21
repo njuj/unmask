@@ -13,6 +13,7 @@ import sys
 import tempfile
 import time
 import unittest
+import unittest.mock
 import zipfile
 import zlib
 from pathlib import Path
@@ -743,6 +744,38 @@ class STIXSubset(unittest.TestCase):
         for host in ("c2.example.com", "printer.local", "box.test", "x.invalid", "a.localhost", "example.org"):
             self.assertIsNone(stix._host_pattern(host), host)
 
+
+class ScriptPeeling(unittest.TestCase):
+    """The vendored unwrap engine: hostile regexes inside a script and the per-sample time limit."""
+
+    def test_huge_regex_repetition_does_not_lose_the_sample(self):
+        for name, text in [("a.ps1", "Write-Output ('abc' -replace 'a{99999999999}','x')"),
+                           ("a.js", "var s = 'abc'.replace(/a{99999999999}/g, 'x');")]:
+            root = trace(text.encode(), name)
+            self.assertEqual(root.kind, "script", name)
+            self.assertFalse([n for n in root.notes if "internal error" in n], name)   # 0.3.0: OverflowError
+
+    def test_large_repetition_count_is_not_run(self):
+        text = "Write-Output ('" + "a" * 200_000 + "' -replace 'a{100000}b','x')"
+        started = time.monotonic()
+        trace(text.encode(), "rep.ps1")
+        self.assertLess(time.monotonic() - started, 10)          # 0.3.0: 51 s
+
+    def test_peeling_gets_the_remaining_time_and_reports_its_limits(self):
+        from unmask import trace as trace_mod
+        real, seen = trace_mod.unwrap, {}
+
+        def spy(text, **kw):
+            seen.update(kw)
+            result = real(text, **kw)
+            result.limits.append("time limit reached")
+            return result
+
+        tracer = Tracer(timeout=60)
+        with unittest.mock.patch.object(trace_mod, "unwrap", spy):
+            root = tracer.trace(b"Write-Output 'hello'", "a.ps1")
+        self.assertLessEqual(seen["timeout"], 60)
+        self.assertIn("script peeling stopped early: time limit reached", root.notes)
 
 
 if __name__ == "__main__":

@@ -252,10 +252,11 @@ class Tracer:
     def _script(self, stage: Stage) -> list[tuple[str, bytes]]:
         text = layers.text_of(stage.data) or stage.data.decode("latin-1")
         try:
-            result = unwrap(text)
+            result = unwrap(text, timeout=max(self.deadline - time.monotonic(), 0.01))
         except ValueError as e:
             stage.notes.append(str(e))
             return []
+        stage.notes.extend(f"script peeling stopped early: {limit}" for limit in result.limits)
         texts = [text] + [layer.text for layer in result.layers]
         lang = result.layers[0].language if result.layers else "text"
         stage.kind = "script" if lang != "unknown" else stage.kind
