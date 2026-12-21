@@ -132,7 +132,7 @@ class Tracer:
                                              found.kind))
         return stage
 
-    # ── stage handlers: each returns the blobs worth peeling ────────────────
+    # stage handlers: each returns the blobs worth peeling
     def _pe(self, stage: Stage) -> list[tuple[str, bytes]]:
         try:
             p = pe.parse(stage.data)

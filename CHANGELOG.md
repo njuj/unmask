@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.2
+
+### Output
+- Text output: the heavy X in front of a recognised family (chain tree, configuration title, final line) is
+  gone; the family name, still in red, carries it. JSON output is unchanged.
+
 ## 0.3.1
 
 ### Security

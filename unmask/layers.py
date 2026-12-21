@@ -201,7 +201,7 @@ def find(data: bytes, max_depth: int = MAX_DEPTH) -> Found | None:
     return None
 
 
-# ── AES with keys found in a script ──────────────────────────────────────────
+# AES with keys found in a script
 
 def b64(s: str) -> bytes | None:
     try:

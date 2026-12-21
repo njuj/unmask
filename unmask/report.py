@@ -16,7 +16,7 @@ from .trace import Stage
 CIRCLED = "①②③④⑤⑥⑦⑧⑨⑩⑪⑫⑬⑭⑮⑯⑰⑱⑲⑳"
 SCHEMA_VERSION = 2
 
-# ── sample-controlled text ──────────────────────────────────────────────────
+# sample-controlled text
 # Names, notes and values come from the sample. Control characters and bidi overrides in them could move
 # the cursor, rewrite the terminal title, hide a line (ESC[8m) or reverse a file name (U+202E), and a
 # newline could add a fake line to an IOC list. They are shown escaped; only this module's colours pass.
@@ -146,7 +146,7 @@ def _render(root: Stage, elapsed: float, color: bool, lookup: dict[str, str] | N
             return
         mark = ""
         if s.config:
-            mark = p(f"  ✖ {s.config.family}" + (f" {s.config.version}" if s.config.version else ""), "1;31")
+            mark = p(f"  {s.config.family}" + (f" {s.config.version}" if s.config.version else ""), "1;31")
         out.append(f" {pad}{branch}{p(number(index[id(s)]), '1;35')} {p(s.name, '1')}  "
                    f"{p(s.detail or s.kind, '36')}  {p(f'{len(s.data):,} B', '2')}  {p(s.sha256[:16], '2')}{mark}")
         sub = pad + ("   " if depth else "")
@@ -223,7 +223,7 @@ def _render(root: Stage, elapsed: float, color: bool, lookup: dict[str, str] | N
     verdict = assessment(root)
     if configs:
         fams = ", ".join(sorted({s.config.family for s in configs}))
-        out.append(p(f" ✖ {fams} found  ·  {len(c2)} C2 endpoint(s)", "1;31")
+        out.append(p(f" {fams} found  ·  {len(c2)} C2 endpoint(s)", "1;31")
                    + p(f"  ·  {verdict['verdict']}, {verdict['confidence']}", "2"))
     elif any(s.kind == "pe" for s in all_stages):
         out.append(p(" no RAT configuration recognised", "1;33") + p("  ·  the chain above is what could be opened "
@@ -234,7 +234,7 @@ def _render(root: Stage, elapsed: float, color: bool, lookup: dict[str, str] | N
 
 
 def config_block(cfg: Config, num: str, p: Painter, lookup: dict[str, str]) -> list[str]:
-    title = f" ✖ {cfg.family}" + (f" {cfg.version}" if cfg.version else "") + " configuration"
+    title = f" {cfg.family}" + (f" {cfg.version}" if cfg.version else "") + " configuration"
     out = [p(title, "1;31") + p(f"  ·  stage {num}, class {cfg.location}" +
                                 ("  ·  field names were obfuscated, values matched by shape" if cfg.renamed else ""), "2")]
     if cfg.confidence:

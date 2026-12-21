@@ -459,7 +459,7 @@ class RDAP(unittest.TestCase):
         self.assertTrue(_lookup_target("kira-lab.duckdns.org"))
 
 
-# ── 0.3.0 validation pass: forged .NET structures, AsyncRAT shape, time, memory, STIX ────────────────
+# 0.3.0 validation pass: forged .NET structures, AsyncRAT shape, time, memory, STIX
 
 def resources_v2(entries: list[tuple[str, int]], tail: bytes) -> bytes:
     """A version-2 .resources file (typed entries, no custom types) whose entries point into `tail`."""

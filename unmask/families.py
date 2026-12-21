@@ -110,7 +110,7 @@ def _port(value: str) -> bool:
     return value.isdigit() and 0 < int(value) < 65536
 
 
-# ── njRAT ───────────────────────────────────────────────────────────────────
+# njRAT
 
 NJ_FIELDS = {
     "VN": "Victim name / campaign", "VR": "Version", "H": "C2 host", "P": "C2 port", "EXE": "Installed as",
@@ -218,7 +218,7 @@ def _separator(v: str) -> bool:
     return 3 <= len(v) <= 12 and not any(c.isalnum() for c in v) and len(set(v)) >= 2
 
 
-# ── XWorm ───────────────────────────────────────────────────────────────────
+# XWorm
 
 XW_FIELDS = {
     "Hosts": "C2 hosts", "Host": "C2 host", "Port": "C2 port", "KEY": "Encryption key", "SPL": "Separator",
@@ -364,7 +364,7 @@ def _xworm_shape(s: str, raw, seen: dict, mutex: str) -> str | None:
     return None
 
 
-# ── AsyncRAT family: AsyncRAT, DcRat, VenomRAT ───────────────────────────────
+# AsyncRAT family: AsyncRAT, DcRat, VenomRAT
 # Every value is sealed by the client's Aes256 class: PBKDF2-SHA1 over the base64-decoded Key field
 # (50,000 rounds) gives a 32-byte AES key and a 64-byte HMAC key; a value is HMAC-SHA256 (32) | IV (16) |
 # AES-256-CBC ciphertext. The HMAC confirms a key and salt pair outright, so candidates are tried, never guessed.

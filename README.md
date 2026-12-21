@@ -24,13 +24,13 @@ $ unmask FpsBooster_v2.1.zip
  ① FpsBooster_v2.1.zip  ZIP, 2 file(s)
     └─② FpsBooster.exe  .NET exe, assembly "bait_booster"
        └─③ FpsBooster.Properties.Resources.resources  .NET resources, 2 entries
-          └─④ icon_data  .NET exe  ✖ njRAT 0.7d
+          └─④ icon_data  .NET exe  njRAT 0.7d
                from resource entry icon_data  ·  XOR (12-byte key "kira-unmask!")
     └─⑤ tools/Updater.exe  .NET exe, assembly "bait_booster"
-       └─⑥ overlay (3,116 bytes after the last section)  .NET exe  ✖ XWorm 5.6
+       └─⑥ overlay (3,116 bytes after the last section)  .NET exe  XWorm 5.6
             from overlay  ·  reversed base64  →  gzip
 
- ✖ XWorm 5.6 configuration  ·  stage ⑥, class Stub.Settings
+ XWorm 5.6 configuration  ·  stage ⑥, class Stub.Settings
    confidence: confirmed  (verified cryptographically or by an exact structure that cannot occur by chance)
    evidence  [confirmed] xworm.aes-md5-mutex: 11 of 11 encrypted values decrypt with AES-256-ECB under MD5("q8R2vT6yN4kP1mXw") to valid padding and printable text
    decrypted with AES-256-ECB, key = MD5(mutex "q8R2vT6yN4kP1mXw") as XWorm derives it
