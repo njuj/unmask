@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import hashlib
 import re
+import time
 from dataclasses import dataclass, field
 
-from .transforms import DECODERS, REWRITES, Decoded, sniff
+from .transforms import DECODERS, REWRITES, Decoded, TooBig, sniff
 
 MAX_LAYERS = 32
 MAX_PASSES = 200
@@ -57,6 +58,11 @@ class Result:
     layers: list[Layer]
     artifacts: list[Artifact]
     stopped: str
+    limits: list[str] = field(default_factory=list)    # every limit hit; any one means the result is incomplete
+
+    @property
+    def complete(self) -> bool:
+        return not self.limits
 
     @property
     def final(self) -> str:
@@ -67,52 +73,95 @@ class Result:
         return sum(sum(layer.rewrites.values()) for layer in self.layers)
 
 
-def _rewrite(layer: Layer) -> None:
+class _Deadline(Exception):
+    pass
+
+
+def _check(deadline: float | None) -> None:
+    if deadline is not None and time.monotonic() >= deadline:     # >=: Windows' clock ticks every ~15 ms
+        raise _Deadline
+
+
+def _rewrite(layer: Layer, deadline: float | None) -> str | None:
+    """Fold to a fixed point. Returns the limit that stopped it early, if one did; the layer keeps every
+    fold made before that."""
     rules = [r for r in REWRITES if layer.language in r.langs]
     text = layer.text
-    for _ in range(MAX_PASSES):
-        changed = False
-        for rule in rules:
-            new, n = rule.fn(text)
-            if n and new != text:
-                layer.rewrites[rule.name] = layer.rewrites.get(rule.name, 0) + n
-                text, changed = new, True
-        if not changed:
-            break
-    layer.text = text
+    try:
+        for _ in range(MAX_PASSES):
+            changed = False
+            for rule in rules:
+                _check(deadline)
+                new, n = rule.fn(text)
+                if n and new != text:
+                    layer.rewrites[rule.name] = layer.rewrites.get(rule.name, 0) + n
+                    text, changed = new, True
+            if not changed:
+                return None
+        return f"layer {layer.index}: rewrite pass limit ({MAX_PASSES}) reached"
+    except TooBig as e:
+        return f"layer {layer.index}: {rule.name}: {e}"
+    finally:
+        layer.text = text
 
 
-def unwrap(text: str, max_layers: int = MAX_LAYERS) -> Result:
+def _decode(layer: Layer, deadline: float | None, limits: list[str]) -> Decoded | None:
+    for dec in DECODERS:
+        _check(deadline)
+        try:
+            decoded = dec(layer.text)
+        except TooBig as e:
+            limits.append(f"layer {layer.index}: {dec.__name__[4:]}: {e}")
+            continue
+        if decoded is not None:
+            return decoded
+    return None
+
+
+def unwrap(text: str, max_layers: int = MAX_LAYERS, language: str | None = None,
+           timeout: float | None = None) -> Result:
+    """Peel `text`. `timeout` (seconds) is checked between rewrite rules and decoders; one rule's pass over
+    one layer is not interrupted. A limit that is hit ends up in Result.limits."""
     if len(text) > MAX_INPUT:
         raise ValueError(f"input is larger than {MAX_INPUT // (1024 * 1024)} MB")
+    deadline = None if not timeout else time.monotonic() + timeout
     layers: list[Layer] = []
     artifacts: list[Artifact] = []
+    limits: list[str] = []
     seen: set[str] = set()
-    current, stopped, language = text, "nothing left to decode", None
-    for index in range(max_layers):
-        layer = Layer(index, language or detect_language(current), current, current)
-        _rewrite(layer)
-        layers.append(layer)
-        seen.add(layer.text.strip())
-        decoded = next((d for d in map(lambda dec: dec(layer.text), DECODERS) if d is not None), None)
-        if decoded is None:
-            break
-        if decoded.text is None:
-            data = decoded.data or b""
+    current, stopped = text, "nothing left to decode"
+    try:
+        for index in range(max_layers):
+            layer = Layer(index, language or detect_language(current), current, current)
+            layers.append(layer)
+            note = _rewrite(layer, deadline)
+            if note:
+                limits.append(note)
+            seen.add(layer.text.strip())
+            decoded = _decode(layer, deadline, limits)
+            if decoded is None:
+                break
+            if decoded.text is None:
+                data = decoded.data or b""
+                layer.decoded_by = decoded
+                artifacts.append(Artifact(sniff(data), len(data), hashlib.sha256(data).hexdigest(), index,
+                                          decoded.technique))
+                stopped = "binary payload extracted"
+                break
+            if decoded.text.strip() in seen:
+                stopped = "decoding loops back to an earlier layer"
+                break
+            if len(decoded.text) > MAX_INPUT:
+                layer.decoded_by = decoded
+                stopped = f"next layer is larger than {MAX_INPUT // (1024 * 1024)} MB"
+                limits.append(stopped)
+                break
             layer.decoded_by = decoded
-            artifacts.append(Artifact(sniff(data), len(data), hashlib.sha256(data).hexdigest(), index,
-                                      decoded.technique))
-            stopped = "binary payload extracted"
-            break
-        if decoded.text.strip() in seen:
-            stopped = "decoding loops back to an earlier layer"
-            break
-        if len(decoded.text) > MAX_INPUT:
-            layer.decoded_by = decoded
-            stopped = f"next layer is larger than {MAX_INPUT // (1024 * 1024)} MB"
-            break
-        layer.decoded_by = decoded
-        current, language = decoded.text, decoded.language    # a wrapper that runs code knows its language
-    else:
-        stopped = f"layer limit ({max_layers}) reached"
-    return Result(layers, artifacts, stopped)
+            current, language = decoded.text, decoded.language    # a wrapper that runs code knows its language
+        else:
+            stopped = f"layer limit ({max_layers}) reached"
+            limits.append(stopped)
+    except _Deadline:
+        stopped = f"time limit ({timeout:g} s) reached"
+        limits.append(stopped)
+    return Result(layers, artifacts, stopped, limits)

@@ -14,14 +14,15 @@ import re
 # there, and allowing it makes an unterminated run of escapes cost O(n^2).
 
 # PowerShell: '...' ('' escapes a quote), "..." without $ expansion (` and "" escape), and here-strings
-# @'<newline>...<newline>'@ / @"..."@, where droppers like to park a big payload.
-_PS_HERE_SQ = r"@'\r?\n[\s\S]*?\r?\n'@"
-_PS_HERE_DQ = r"@\"\r?\n(?:[^`$]|`[\s\S])*?\r?\n\"@"
+# @'<newline>...<newline>'@ / @"..."@, where droppers like to park a big payload. A here-string body
+# stops at the next opener of its own kind, so an unclosed one costs the text up to the next, not the rest.
+_PS_HERE_SQ = r"@'\r?\n(?:(?!@'\r?\n)[\s\S])*?\r?\n'@"
+_PS_HERE_DQ = r"@\"\r?\n(?:(?!@\"\r?\n)(?:[^`$]|`[\s\S]))*?\r?\n\"@"
 _PS_SQ = r"(?<!')'[^']*(?:''[^']*)*'"
 PS_STR = (r"(?:" + _PS_HERE_SQ + "|" + _PS_HERE_DQ + "|" + _PS_SQ +
           r"|(?<![`\"])\"[^\"`$]*(?:(?:`.|\"\")[^\"`$]*)*\")")
 # Where literals are, for skipping: also expandable strings ("...$x..."), which cannot be folded
-PS_ANY_STR = (r"(?:" + _PS_HERE_SQ + r"|@\"\r?\n[\s\S]*?\r?\n\"@|" + _PS_SQ +
+PS_ANY_STR = (r"(?:" + _PS_HERE_SQ + r"|@\"\r?\n(?:(?!@\"\r?\n)[\s\S])*?\r?\n\"@|" + _PS_SQ +
               r"|(?<![`\"])\"[^\"`]*(?:(?:`[\s\S]|\"\")[^\"`]*)*\")")
 PS_SINGLE = r"(?:" + _PS_HERE_SQ + "|" + _PS_SQ + ")"
 # JavaScript: '...' and "..." with backslash escapes, single line

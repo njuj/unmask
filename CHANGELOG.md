@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.3.1
+
+### Security
+- The vendored unwrap engine is now unwrap 0.3.0. A regex with a huge repetition count inside a script
+  (`-replace 'a{99999999999}'`, `.replace(/a{99999999999}/)`) raised `OverflowError`, and the whole
+  sample was reported as "could not be opened"; the replace is now left undecoded and the analysis
+  goes on. A large but valid count (`a{100000}b` over 200 KB) took 51 s; such a replace is no longer
+  run, and the sample takes 1.4 s. unwrap's other 0.3.0 script fixes come with it: folds that grew
+  without bound, numbers over 4,300 digits that crashed the run, and regexes that were quadratic on
+  crafted input.
+- Script peeling now gets the time left of the sample's `--timeout`; before, it was not bounded by it.
+  When peeling stops at a limit, the stage says so ("script peeling stopped early: ...").
+
+### Known limitations
+- The timeout is checked between unwrap's rewrite rules and decoders: one rule's pass over one layer
+  is not interrupted.
+
 ## 0.3.0
 
 ### Security
