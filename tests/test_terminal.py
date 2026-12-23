@@ -196,6 +196,32 @@ class StderrPaths(unittest.TestCase):
         self.assert_escaped(err)
 
 
+class UnexpectedError(unittest.TestCase):
+    """An error outside the per-file handler (rendering, writing --iocs/--yara/--stix) left main: exit 1, which
+    means "configuration found", and Python's traceback raw on stderr."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.d = Path(self._tmp.name)
+        self.addCleanup(self._tmp.cleanup)
+        (self.d / "a.bat").write_bytes(b"@echo off\r\nset a=1\r\n")
+
+    def test_a_bug_exits_2_with_the_traceback_escaped(self):
+        bad = "".join(raw for raw, _ in HOSTILE)
+        shown = "".join(s for _, s in HOSTILE)
+        with unittest.mock.patch.object(report, "render", side_effect=RuntimeError("boom " + bad)):
+            code, out, err = run(self.d / "a.bat")
+        self.assertEqual(code, 2)                      # could not run, not 1 (configuration found)
+        self.assertTrue(err.startswith("Traceback (most recent call last):"), err)
+        self.assertIn("\nRuntimeError: boom " + shown + "\n", err)
+        self.assertEqual(raw_unsafe(err), [])
+
+    def test_an_output_file_that_cannot_be_written_exits_2(self):
+        code, out, err = run(self.d / "a.bat", "--iocs", self.d)     # a folder, not a file
+        self.assertEqual(code, 2)
+        self.assertRegex(err, r"\n(PermissionError|IsADirectoryError): ")
+
+
 class SampleColours(unittest.TestCase):
     """A colour code in the sample that equals one of this tool's own is the sample's, and is shown escaped."""
 

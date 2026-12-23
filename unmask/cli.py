@@ -11,6 +11,7 @@ import os
 import stat
 import sys
 import time
+import traceback
 import uuid
 from pathlib import Path
 
@@ -101,6 +102,15 @@ def _console_utf8() -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
+    try:
+        return _main(argv)
+    except Exception:  # noqa: BLE001 - a bug or an output file that cannot be written: Python's traceback, escaped
+        for line in traceback.format_exc().rstrip("\n").split("\n"):   # not splitlines(): it also splits on \x1c, \x85, \u2028
+            print(report.oneline(line), file=sys.stderr)
+        return 2                                  # could not run: 1 would read as a configuration found
+
+
+def _main(argv: list[str] | None) -> int:
     args = build_parser().parse_args(argv)
     _console_utf8()
     color = not args.no_color and sys.stdout.isatty() and "NO_COLOR" not in os.environ
