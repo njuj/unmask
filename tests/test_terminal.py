@@ -13,6 +13,7 @@ import sys
 import tempfile
 import unicodedata
 import unittest
+import unittest.mock
 import zipfile
 from pathlib import Path
 
@@ -125,6 +126,72 @@ class HostileFileNames(unittest.TestCase):
             for name in os.listdir(d):
                 self.assertIn(clean(name), out)
         self.assertGreaterEqual(tried, 6)
+
+
+HOSTILE_NAME = "s\u202eabc\U000e0041\u2028\x9b2J\x85\u200b.bin"
+SHOWN_NAME = r"s\u202eabc\U000e0041\u2028\x9b2J\x85\u200b.bin"
+
+
+class StderrPaths(unittest.TestCase):
+    """TT-4: every stderr line names the sample by its path, and the path is the attacker's."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.d = Path(self._tmp.name)
+        self.addCleanup(self._tmp.cleanup)
+
+    def assert_escaped(self, err):
+        self.assertEqual(raw_unsafe(err), [], err)
+        self.assertIn(SHOWN_NAME, err)
+
+    def test_missing_file(self):
+        code, out, err = run(self.d / HOSTILE_NAME)
+        self.assertEqual(code, 2)
+        self.assert_escaped(err)
+
+    def test_oversized_file(self):
+        (self.d / HOSTILE_NAME).write_bytes(b"x" * 64)
+        with unittest.mock.patch.object(cli, "MAX_INPUT", 16):
+            code, out, err = run(self.d / HOSTILE_NAME)
+        self.assertIn("larger than", err)
+        self.assert_escaped(err)
+
+    def test_internal_error_names_the_file_and_the_message_escaped(self):
+        (self.d / HOSTILE_NAME).write_bytes(b"@echo off\r\n")
+        with unittest.mock.patch.object(cli.Tracer, "trace", side_effect=RuntimeError("bad \x1b]0;t\x07\U000e0042")):
+            code, out, err = run(self.d / HOSTILE_NAME)
+        self.assertIn(r"internal error RuntimeError: bad \x1b]0;t\x07\U000e0042", err)
+        self.assert_escaped(err)
+
+    def test_trace_errors_name_the_file_escaped(self):
+        (self.d / HOSTILE_NAME).write_bytes(b"@echo off\r\n")
+
+        def trace(tracer, data, name):
+            tracer.errors.append("stage could not be opened")
+            return real(tracer, data, name)
+        real = cli.Tracer.trace
+        with unittest.mock.patch.object(cli.Tracer, "trace", trace):
+            code, out, err = run(self.d / HOSTILE_NAME)
+        self.assertIn("stage could not be opened", err)
+        self.assert_escaped(err)
+
+    def test_link_in_a_folder(self):
+        target = self.d / "real.bat"
+        target.write_bytes(b"@echo off\r\n")
+        try:
+            os.symlink(target, self.d / HOSTILE_NAME)
+        except (OSError, NotImplementedError) as e:
+            self.skipTest(f"cannot create a symbolic link here: {e}")
+        code, out, err = run(self.d)
+        self.assertIn("a link, skipped", err)
+        self.assert_escaped(err)
+
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "needs a FIFO")
+    def test_fifo(self):
+        os.mkfifo(self.d / HOSTILE_NAME)
+        code, out, err = run(self.d / HOSTILE_NAME)
+        self.assertIn("not a regular file", err)
+        self.assert_escaped(err)
 
 
 if __name__ == "__main__":
