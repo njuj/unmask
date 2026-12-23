@@ -1,5 +1,27 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+- **Breaking for scripts that read the exit code:** an unexpected error ended with Python's exit code 1, which reads
+  as "configuration found". It now exits `2`, the error code, with the traceback (escaped) on stderr.
+
+### Security
+- Names and values from a sample is escaped for the terminal by Unicode category, not by a list of ranges: every
+  control (Cc), format (Cf: bidi marks, zero-width and tag characters, U+00AD, U+061C), line or paragraph separator
+  (Zl, Zp), lone surrogate (Cs) and code point unassigned in the running Python's Unicode (Cn) is shown as `\xNN`,
+  `\uNNNN` or `\UNNNNNNNN`. Before, among others, tag characters, U+00AD, U+061C, lone surrogates and unassigned
+  code points reached the terminal raw. Private-use characters stay as they are; JSON output is unchanged.
+- Every stderr line that names a sample (a link skipped, not a regular file, over the size limit, a read error, a
+  stage's trace error) printed its path raw; the path is the attacker's choice. It is escaped now.
+- Colour codes inside a sample's text (the same `ESC[...m` sequences unmask uses) reached the terminal, with or
+  without `--no-color`, so a sample could colour its own text. Only unmask's own colour codes pass now; without
+  colour no escape sequence is written.
+- An unexpected error (a bug) printed Python's traceback raw, and a traceback can quote the input. Every line of it
+  is now escaped the same way.
+- A usage error repeated the offending argument raw (`unrecognized arguments: ...`), and a file name can start with
+  `-`. The message is now escaped; argparse's wording and exit code 2 are unchanged.
+
 ## 0.3.2
 
 ### Output
