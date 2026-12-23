@@ -1,0 +1,131 @@
+"""Terminal output escapes by Unicode category, not by a list (TT-3, TT-4).
+
+Synthetic inputs only: strings built in memory, ZIP archives built in memory whose member names are hostile, and
+small batch-text temporary files with hostile names. Nothing is run or fetched. Each test fails before the change it
+belongs to: tag characters (U+E0000-E007F), U+00AD and other format characters outside the old list reached the
+terminal raw."""
+
+import contextlib
+import io
+import json
+import os
+import sys
+import tempfile
+import unicodedata
+import unittest
+import zipfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+from unmask import cli, report  # noqa: E402
+from unmask.report import oneline as clean  # noqa: E402
+from unmask.trace import trace  # noqa: E402
+
+UNSAFE = {"Cc", "Cf", "Zl", "Zp", "Cs"}
+LONE = b"\xff".decode("utf-8", "surrogateescape")        # what a non-UTF-8 byte becomes under surrogateescape
+# (raw, as printed)
+HOSTILE = [
+    ("\x1b[31mred", r"\x1b[31mred"),                     # CSI colour
+    ("\x1b[10;5Hmoved", r"\x1b[10;5Hmoved"),             # CSI cursor move
+    ("\x1b[2J\x1b[H", r"\x1b[2J\x1b[H"),                 # clear screen, cursor home
+    ("\x1b]0;owned\x07", r"\x1b]0;owned\x07"),           # OSC 0 title, BEL terminator
+    ("\x1b]52;c;ZXZpbA==\x1b\\", r"\x1b]52;c;ZXZpbA==\x1b" "\\"),   # OSC 52 clipboard, ST terminator
+    ("\x9b2J", r"\x9b2J"),                               # C1 CSI
+    ("ok\rFAKE", r"ok\x0dFAKE"),                         # carriage return overwrites the line
+    ("abc\x08\x08\x08xyz", r"abc\x08\x08\x08xyz"),       # backspace
+    ("\u202etxt.exe", r"\u202etxt.exe"),                 # right-to-left override
+    ("\u2066\u2067\u2068\u2069", r"\u2066\u2067\u2068\u2069"),   # bidi isolates
+    ("a\u2028b\u2029c", r"a\u2028b\u2029c"),             # line and paragraph separators
+    ("a\u200bb\ufeffc", r"a\u200bb\ufeffc"),             # zero-width space, BOM
+    ("x\U000e0041\U000e007f", r"x\U000e0041\U000e007f"),  # tag characters: invisible text
+    ("a\U0001d173b", r"a\U0001d173b"),                   # musical format character
+    ("lone" + LONE, r"lone\udcff"),                      # lone surrogate
+]
+ORDINARY = ["plain ascii ~!@#$%^&*()", "\u0645\u0642\u0647\u0649 \u4e2d\u6587 caf\u00e9 e\u0301", "tab\tkept",
+            "\U0001f600 emoji", "\u00a0nbsp and \u3000ideographic space"]
+
+
+def raw_unsafe(text: str, allowed: str = "\n") -> list[str]:
+    return sorted({f"U+{ord(c):04X}" for c in text if unicodedata.category(c) in UNSAFE and c not in allowed})
+
+
+
+
+class Escaper(unittest.TestCase):
+    def test_every_control_format_and_separator_character_is_escaped(self):
+        bad = [f"U+{n:04X}" for n in range(0x110000)
+               if unicodedata.category(chr(n)) in UNSAFE and raw_unsafe(clean(chr(n)), "")]
+        self.assertEqual(bad, [])
+
+    def test_hostile_sequences_print_as_escapes_and_ordinary_text_is_unchanged(self):
+        for raw, shown in HOSTILE:
+            with self.subTest(shown=shown):
+                self.assertEqual(clean(f"<{raw}>"), f"<{shown}>")
+        self.assertEqual(clean("a\tb\nc"), r"a\x09b\x0ac")
+        for text in ORDINARY[:2] + ORDINARY[3:]:
+            self.assertEqual(clean(text), text)
+
+
+def zip_of(files: dict) -> bytes:
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+        for name, data in files.items():
+            z.writestr(name, data)
+    return buf.getvalue()
+
+
+# member names: the hostile battery without the lone surrogate (a ZIP name cannot hold one) and without the
+# backslash of the ST terminator (zipfile turns it into a folder separator)
+IN_ZIP = [(raw, shown) for raw, shown in HOSTILE if raw != "lone" + LONE and "\\" not in raw]
+MEMBERS = {f"m{i}{raw}.bat": f"@echo off\r\nset a={i}\r\n".encode() for i, (raw, _) in enumerate(IN_ZIP)}
+
+
+class Report(unittest.TestCase):
+    def test_member_names_are_escaped_in_the_report_and_the_ioc_list(self):
+        root = trace(zip_of(MEMBERS), "a.zip")
+        out = report.render(root, 0, color=False)
+        listed = report.ioc_list(root)
+        self.assertEqual(raw_unsafe(out), [])
+        self.assertEqual(raw_unsafe(listed), [])
+        for i, (_, shown) in enumerate(IN_ZIP):
+            self.assertIn(f"m{i}{shown}.bat", out)
+            self.assertIn(f"m{i}{shown}.bat", listed)
+        names = {s["name"] for s in json.loads(report.to_json(root, 0))["chain"]["children"]}
+        self.assertEqual(names, set(MEMBERS))                  # JSON keeps the names themselves
+
+
+NAMES = ["bidi\u202eabc.bat", "tag\U000e0041\U000e0042.bat", "zw\u200b\ufeff.bat", "line\u2028sep.bat",
+         "isolate\u2066x\u2069.bat", "c1\x9b2J.bat", "nel\x85.bat", "lone\udc80.bat", "soft\xadhyphen.bat",
+         "esc\x1b[2J.bat", "cr\rx.bat"]
+
+
+def run(*argv):
+    out, err = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        code = cli.main([*map(str, argv), "--no-color"])
+    return code, out.getvalue(), err.getvalue()
+
+
+class HostileFileNames(unittest.TestCase):
+    """Files whose names this OS accepts (Windows: bidi, tag, zero-width, U+2028, C1, U+00AD, lone surrogates)."""
+
+    def test_printed_name_is_escaped(self):
+        tried = 0
+        with tempfile.TemporaryDirectory() as d:
+            for name in NAMES:
+                try:
+                    Path(d, name).write_bytes(b"@echo off\r\nset a=1\r\n")
+                except (OSError, UnicodeError):
+                    continue                     # this file system does not accept the name
+                tried += 1
+            code, out, err = run(d)
+            self.assertEqual(raw_unsafe(out + err), [], err)
+            for name in os.listdir(d):
+                self.assertIn(clean(name), out)
+        self.assertGreaterEqual(tried, 6)
+
+
+if __name__ == "__main__":
+    unittest.main()

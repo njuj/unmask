@@ -6,6 +6,7 @@ from __future__ import annotations
 import datetime
 import json
 import re
+import unicodedata
 import uuid
 from dataclasses import asdict
 
@@ -20,19 +21,25 @@ SCHEMA_VERSION = 2
 # Names, notes and values come from the sample. Control characters and bidi overrides in them could move
 # the cursor, rewrite the terminal title, hide a line (ESC[8m) or reverse a file name (U+202E), and a
 # newline could add a fake line to an IOC list. They are shown escaped; only this module's colours pass.
-_UNSAFE = re.compile(r"[\x00-\x1f\x7f-\x9f\u200b-\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069\ufeff]")
+# Escaped by Unicode category, not a list: controls (C0, C1), format characters (bidi, zero-width, tag
+# characters), line and paragraph separators, lone surrogates. Printable ASCII is never looked up.
+_CANDIDATE = re.compile("[^\x20-\x7e]")
+_UNSAFE = frozenset(("Cc", "Cf", "Zl", "Zp", "Cs"))
 _OUR_SGR = re.compile(r"(\x1b\[(?:0|1|2|33|35|36|1;31|1;33|1;35|1;36)m)")
 TELEGRAM_TOKEN = re.compile(r"(?<![0-9])(\d{6,12}):[A-Za-z0-9_-]{30,50}(?![A-Za-z0-9_-])")  # also inside .../bot<token>/
 
 
 def _escape(m: re.Match) -> str:
-    c = ord(m.group(0))
-    return f"\\x{c:02x}" if c < 0x100 else f"\\u{c:04x}"
+    c = m.group(0)
+    if unicodedata.category(c) not in _UNSAFE:
+        return c
+    n = ord(c)
+    return f"\\x{n:02x}" if n < 0x100 else f"\\u{n:04x}" if n < 0x10000 else f"\\U{n:08x}"
 
 
 def oneline(text: str) -> str:
     """Sample text made safe for one line of a terminal or a list: every control character escaped."""
-    return _UNSAFE.sub(_escape, text)
+    return _CANDIDATE.sub(_escape, text)
 
 
 def terminal_safe(line: str) -> str:
