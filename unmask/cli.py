@@ -21,8 +21,13 @@ from .trace import TIMEOUT, Tracer
 MAX_INPUT = 200 * 1024 * 1024
 
 
+class _Parser(argparse.ArgumentParser):
+    def error(self, message):
+        super().error(report.oneline(message))     # argparse quotes the offending argument (a file name can start with -)
+
+
 def build_parser() -> argparse.ArgumentParser:
-    ap = argparse.ArgumentParser(
+    ap = _Parser(
         prog="unmask",
         description="Unwrap a malware sample stage by stage (bait, loader, payload) without running it, and extract "
                     "the RAT configuration at the end: C2 hosts and ports, keys, mutex, install paths, Telegram bot. "
