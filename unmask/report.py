@@ -6,6 +6,7 @@ from __future__ import annotations
 import datetime
 import json
 import re
+import secrets
 import unicodedata
 import uuid
 from dataclasses import asdict
@@ -20,12 +21,15 @@ SCHEMA_VERSION = 2
 # sample-controlled text
 # Names, notes and values come from the sample. Control characters and bidi overrides in them could move
 # the cursor, rewrite the terminal title, hide a line (ESC[8m) or reverse a file name (U+202E), and a
-# newline could add a fake line to an IOC list. They are shown escaped; only this module's colours pass.
+# newline could add a fake line to an IOC list. They are shown escaped; only this module's colours pass:
+# Painter writes a marker holding a random per-process token, which text from a sample cannot contain, and only
+# that marker becomes an escape sequence. An ESC[1;31m in the sample is shown escaped like any other.
 # Escaped by Unicode category, not a list: controls (C0, C1), format characters (bidi, zero-width, tag
 # characters), line and paragraph separators, lone surrogates. Printable ASCII is never looked up.
 _CANDIDATE = re.compile("[^\x20-\x7e]")
 _UNSAFE = frozenset(("Cc", "Cf", "Zl", "Zp", "Cs"))
-_OUR_SGR = re.compile(r"(\x1b\[(?:0|1|2|33|35|36|1;31|1;33|1;35|1;36)m)")
+_MARK = secrets.token_hex(8)
+_OUR_SGR = re.compile(f"\x00{_MARK}([0-9;]+)\x00")
 TELEGRAM_TOKEN = re.compile(r"(?<![0-9])(\d{6,12}):[A-Za-z0-9_-]{30,50}(?![A-Za-z0-9_-])")  # also inside .../bot<token>/
 
 
@@ -44,7 +48,7 @@ def oneline(text: str) -> str:
 
 def terminal_safe(line: str) -> str:
     parts = _OUR_SGR.split(line)
-    return "".join(p if i % 2 else oneline(p) for i, p in enumerate(parts))
+    return "".join(f"\x1b[{p}m" if i % 2 else oneline(p) for i, p in enumerate(parts))
 
 
 def redact(text: str) -> str:
@@ -100,7 +104,7 @@ class Painter:
         self.on = color
 
     def __call__(self, s: str, code: str) -> str:
-        return f"\x1b[{code}m{s}\x1b[0m" if self.on else s
+        return f"\x00{_MARK}{code}\x00{s}\x00{_MARK}0\x00" if self.on else s
 
 
 def assessment(root: Stage) -> dict:
@@ -202,7 +206,7 @@ def _render(root: Stage, elapsed: float, color: bool, lookup: dict[str, str] | N
     if behaviour or techniques:
         out += ["", p(" BEHAVIOUR", "1")]
         for t, s in techniques:
-            out.append(f"   {p(t.id, '35'):<20} {t.name}  {p(number(index[id(s)]), '2')}  "
+            out.append(f"   {p(t.id.ljust(20), '35')} {t.name}  {p(number(index[id(s)]), '2')}  "
                        + p("from the configuration", "2"))
             out.append(p(f"      {t.basis}", "2"))
         if behaviour:
@@ -213,7 +217,7 @@ def _render(root: Stage, elapsed: float, color: bool, lookup: dict[str, str] | N
             if (tech, desc) in seen:
                 continue
             seen.add((tech, desc))
-            out.append(f"   {p(tech, '35'):<20} {desc}  {p(number(index[id(s)]), '2')}  " + p("weak", "2"))
+            out.append(f"   {p(tech.ljust(20), '35')} {desc}  {p(number(index[id(s)]), '2')}  " + p("weak", "2"))
             out.append(p(f"      {evidence[:120]}", "2"))
 
     iocs = other_iocs(root)
@@ -221,7 +225,7 @@ def _render(root: Stage, elapsed: float, color: bool, lookup: dict[str, str] | N
         out += ["", p(" OTHER INDICATORS", "1")]
         for kind, values in iocs.items():
             for v in values[:15]:
-                out.append(f"   {p(kind[:-1] if kind.endswith('s') else kind, '2'):<10} {defang(v)}")
+                out.append(f"   {p((kind[:-1] if kind.endswith('s') else kind).ljust(10), '2')} {defang(v)}")
 
     for limit in root.limits:
         out.append(p(f" limit  {limit}: the analysis above is incomplete", "1;33"))

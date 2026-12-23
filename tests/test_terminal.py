@@ -194,5 +194,26 @@ class StderrPaths(unittest.TestCase):
         self.assert_escaped(err)
 
 
+class SampleColours(unittest.TestCase):
+    """A colour code in the sample that equals one of this tool's own is the sample's, and is shown escaped."""
+
+    FORGED = "\x1b[1;31mMALICIOUS\x1b[0m\x1b[2m\x1b[36m"
+    SHOWN = r"\x1b[1;31mMALICIOUS\x1b[0m\x1b[2m\x1b[36m"
+
+    def root(self):
+        return trace(zip_of({f"a{self.FORGED}.bat": b"@echo off\r\nset a=1\r\n"}), "a.zip")
+
+    def test_without_colour_no_escape_sequence_is_written(self):
+        out = report.render(self.root(), 0, color=False)
+        self.assertNotIn("\x1b", out)
+        self.assertIn(f"a{self.SHOWN}.bat", out)
+
+    def test_with_colour_only_our_own_codes_pass(self):
+        out = report.render(self.root(), 0, color=True)
+        self.assertIn(f"a{self.SHOWN}.bat", out)
+        self.assertIn("\x1b[1;36m unmask v", out)              # our own colours are still written
+        self.assertNotIn("\x00", out)                          # and no marker is left behind
+
+
 if __name__ == "__main__":
     unittest.main()
