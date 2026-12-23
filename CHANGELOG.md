@@ -22,6 +22,11 @@
 - A usage error repeated the offending argument raw (`unrecognized arguments: ...`), and a file name can start with
   `-`. The message is now escaped; argparse's wording and exit code 2 are unchanged.
 
+### Tests
+- `test_many_mz_bytes_are_cheap` (20 s) measures this process's CPU time (`time.process_time`) instead of
+  wall-clock time, with the same limit: on a loaded machine it failed although the scan was as fast as ever. The
+  slow code it guards, put back, still fails it.
+
 ## 0.3.2
 
 ### Output

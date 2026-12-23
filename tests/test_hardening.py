@@ -617,9 +617,9 @@ class EmbeddedExecutables(unittest.TestCase):
         self.assertEqual([len(s.data) for s in embedded], [len(tail) - 4096])
 
     def test_many_mz_bytes_are_cheap(self):
-        started = time.monotonic()
+        started = time.process_time()      # this process's CPU time: a loaded machine does not count against it
         root = trace(sample("bait_booster") + b"MZ" * 4 * 2**20, "carrier.exe")   # 8 MB of "MZ"
-        self.assertLess(time.monotonic() - started, 20)
+        self.assertLess(time.process_time() - started, 20)
         self.assertEqual([s for s in root.walk() if s.origin.startswith("executable embedded")], [])
 
 
