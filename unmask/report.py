@@ -27,7 +27,7 @@ SCHEMA_VERSION = 2
 # Escaped by Unicode category, not a list: controls (C0, C1), format characters (bidi, zero-width, tag
 # characters), line and paragraph separators, lone surrogates. Printable ASCII is never looked up.
 _CANDIDATE = re.compile("[^\x20-\x7e]")
-_UNSAFE = frozenset(("Cc", "Cf", "Zl", "Zp", "Cs"))
+_UNSAFE = frozenset(("Cc", "Cf", "Zl", "Zp", "Cs", "Cn"))   # Cn: unassigned in this Python's Unicode
 _MARK = secrets.token_hex(8)
 _OUR_SGR = re.compile(f"\x00{_MARK}([0-9;]+)\x00")
 TELEGRAM_TOKEN = re.compile(r"(?<![0-9])(\d{6,12}):[A-Za-z0-9_-]{30,50}(?![A-Za-z0-9_-])")  # also inside .../bot<token>/
