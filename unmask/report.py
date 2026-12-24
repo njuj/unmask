@@ -6,6 +6,8 @@ from __future__ import annotations
 import datetime
 import json
 import re
+import secrets
+import unicodedata
 import uuid
 from dataclasses import asdict
 
@@ -16,28 +18,37 @@ from .trace import Stage
 CIRCLED = "①②③④⑤⑥⑦⑧⑨⑩⑪⑫⑬⑭⑮⑯⑰⑱⑲⑳"
 SCHEMA_VERSION = 2
 
-# ── sample-controlled text ──────────────────────────────────────────────────
+# sample-controlled text
 # Names, notes and values come from the sample. Control characters and bidi overrides in them could move
 # the cursor, rewrite the terminal title, hide a line (ESC[8m) or reverse a file name (U+202E), and a
-# newline could add a fake line to an IOC list. They are shown escaped; only this module's colours pass.
-_UNSAFE = re.compile(r"[\x00-\x1f\x7f-\x9f\u200b-\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069\ufeff]")
-_OUR_SGR = re.compile(r"(\x1b\[(?:0|1|2|33|35|36|1;31|1;33|1;35|1;36)m)")
+# newline could add a fake line to an IOC list. They are shown escaped; only this module's colours pass:
+# Painter writes a marker holding a random per-process token, which text from a sample cannot contain, and only
+# that marker becomes an escape sequence. An ESC[1;31m in the sample is shown escaped like any other.
+# Escaped by Unicode category, not a list: controls (C0, C1), format characters (bidi, zero-width, tag
+# characters), line and paragraph separators, lone surrogates. Printable ASCII is never looked up.
+_CANDIDATE = re.compile("[^\x20-\x7e]")
+_UNSAFE = frozenset(("Cc", "Cf", "Zl", "Zp", "Cs", "Cn"))   # Cn: unassigned in this Python's Unicode
+_MARK = secrets.token_hex(8)
+_OUR_SGR = re.compile(f"\x00{_MARK}([0-9;]+)\x00")
 TELEGRAM_TOKEN = re.compile(r"(?<![0-9])(\d{6,12}):[A-Za-z0-9_-]{30,50}(?![A-Za-z0-9_-])")  # also inside .../bot<token>/
 
 
 def _escape(m: re.Match) -> str:
-    c = ord(m.group(0))
-    return f"\\x{c:02x}" if c < 0x100 else f"\\u{c:04x}"
+    c = m.group(0)
+    if unicodedata.category(c) not in _UNSAFE:
+        return c
+    n = ord(c)
+    return f"\\x{n:02x}" if n < 0x100 else f"\\u{n:04x}" if n < 0x10000 else f"\\U{n:08x}"
 
 
 def oneline(text: str) -> str:
     """Sample text made safe for one line of a terminal or a list: every control character escaped."""
-    return _UNSAFE.sub(_escape, text)
+    return _CANDIDATE.sub(_escape, text)
 
 
 def terminal_safe(line: str) -> str:
     parts = _OUR_SGR.split(line)
-    return "".join(p if i % 2 else oneline(p) for i, p in enumerate(parts))
+    return "".join(f"\x1b[{p}m" if i % 2 else oneline(p) for i, p in enumerate(parts))
 
 
 def redact(text: str) -> str:
@@ -93,7 +104,7 @@ class Painter:
         self.on = color
 
     def __call__(self, s: str, code: str) -> str:
-        return f"\x1b[{code}m{s}\x1b[0m" if self.on else s
+        return f"\x00{_MARK}{code}\x00{s}\x00{_MARK}0\x00" if self.on else s
 
 
 def assessment(root: Stage) -> dict:
@@ -146,7 +157,7 @@ def _render(root: Stage, elapsed: float, color: bool, lookup: dict[str, str] | N
             return
         mark = ""
         if s.config:
-            mark = p(f"  ✖ {s.config.family}" + (f" {s.config.version}" if s.config.version else ""), "1;31")
+            mark = p(f"  {s.config.family}" + (f" {s.config.version}" if s.config.version else ""), "1;31")
         out.append(f" {pad}{branch}{p(number(index[id(s)]), '1;35')} {p(s.name, '1')}  "
                    f"{p(s.detail or s.kind, '36')}  {p(f'{len(s.data):,} B', '2')}  {p(s.sha256[:16], '2')}{mark}")
         sub = pad + ("   " if depth else "")
@@ -195,7 +206,7 @@ def _render(root: Stage, elapsed: float, color: bool, lookup: dict[str, str] | N
     if behaviour or techniques:
         out += ["", p(" BEHAVIOUR", "1")]
         for t, s in techniques:
-            out.append(f"   {p(t.id, '35'):<20} {t.name}  {p(number(index[id(s)]), '2')}  "
+            out.append(f"   {p(t.id.ljust(20), '35')} {t.name}  {p(number(index[id(s)]), '2')}  "
                        + p("from the configuration", "2"))
             out.append(p(f"      {t.basis}", "2"))
         if behaviour:
@@ -206,7 +217,7 @@ def _render(root: Stage, elapsed: float, color: bool, lookup: dict[str, str] | N
             if (tech, desc) in seen:
                 continue
             seen.add((tech, desc))
-            out.append(f"   {p(tech, '35'):<20} {desc}  {p(number(index[id(s)]), '2')}  " + p("weak", "2"))
+            out.append(f"   {p(tech.ljust(20), '35')} {desc}  {p(number(index[id(s)]), '2')}  " + p("weak", "2"))
             out.append(p(f"      {evidence[:120]}", "2"))
 
     iocs = other_iocs(root)
@@ -214,7 +225,7 @@ def _render(root: Stage, elapsed: float, color: bool, lookup: dict[str, str] | N
         out += ["", p(" OTHER INDICATORS", "1")]
         for kind, values in iocs.items():
             for v in values[:15]:
-                out.append(f"   {p(kind[:-1] if kind.endswith('s') else kind, '2'):<10} {defang(v)}")
+                out.append(f"   {p((kind[:-1] if kind.endswith('s') else kind).ljust(10), '2')} {defang(v)}")
 
     for limit in root.limits:
         out.append(p(f" limit  {limit}: the analysis above is incomplete", "1;33"))
@@ -223,7 +234,7 @@ def _render(root: Stage, elapsed: float, color: bool, lookup: dict[str, str] | N
     verdict = assessment(root)
     if configs:
         fams = ", ".join(sorted({s.config.family for s in configs}))
-        out.append(p(f" ✖ {fams} found  ·  {len(c2)} C2 endpoint(s)", "1;31")
+        out.append(p(f" {fams} found  ·  {len(c2)} C2 endpoint(s)", "1;31")
                    + p(f"  ·  {verdict['verdict']}, {verdict['confidence']}", "2"))
     elif any(s.kind == "pe" for s in all_stages):
         out.append(p(" no RAT configuration recognised", "1;33") + p("  ·  the chain above is what could be opened "
@@ -234,7 +245,7 @@ def _render(root: Stage, elapsed: float, color: bool, lookup: dict[str, str] | N
 
 
 def config_block(cfg: Config, num: str, p: Painter, lookup: dict[str, str]) -> list[str]:
-    title = f" ✖ {cfg.family}" + (f" {cfg.version}" if cfg.version else "") + " configuration"
+    title = f" {cfg.family}" + (f" {cfg.version}" if cfg.version else "") + " configuration"
     out = [p(title, "1;31") + p(f"  ·  stage {num}, class {cfg.location}" +
                                 ("  ·  field names were obfuscated, values matched by shape" if cfg.renamed else ""), "2")]
     if cfg.confidence:

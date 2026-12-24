@@ -235,7 +235,7 @@ class Metadata:
         self.rows: dict[int, list[tuple]] = {}
         self._tables(tables)
 
-    # ── heaps ────────────────────────────────────────────────────────────
+    # heaps
     def string(self, idx: int) -> str:
         h = self.strings_heap
         if not 0 <= idx < len(h):
@@ -272,7 +272,7 @@ class Metadata:
             i += used + max(n, 1)
         return out
 
-    # ── tables ───────────────────────────────────────────────────────────
+    # tables
     def _tables(self, t: bytes) -> None:
         heap_sizes = t[6]
         valid = struct.unpack_from("<Q", t, 8)[0]
@@ -347,7 +347,7 @@ class Metadata:
             return "?"
         return f"{ns}.{name}" if ns else name
 
-    # ── what the tool needs ──────────────────────────────────────────────
+    # what the tool needs
     def read(self) -> Assembly:
         typedefs = self.rows.get(0x02, [])
         fields = self.rows.get(0x04, [])

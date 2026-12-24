@@ -11,6 +11,7 @@ import os
 import stat
 import sys
 import time
+import traceback
 import uuid
 from pathlib import Path
 
@@ -20,8 +21,13 @@ from .trace import TIMEOUT, Tracer
 MAX_INPUT = 200 * 1024 * 1024
 
 
+class _Parser(argparse.ArgumentParser):
+    def error(self, message):
+        super().error(report.oneline(message))     # argparse quotes the offending argument (a file name can start with -)
+
+
 def build_parser() -> argparse.ArgumentParser:
-    ap = argparse.ArgumentParser(
+    ap = _Parser(
         prog="unmask",
         description="Unwrap a malware sample stage by stage (bait, loader, payload) without running it, and extract "
                     "the RAT configuration at the end: C2 hosts and ports, keys, mutex, install paths, Telegram bot. "
@@ -44,6 +50,11 @@ def build_parser() -> argparse.ArgumentParser:
     return ap
 
 
+def _shown(path: Path) -> str:
+    """A sample's path for stderr: its name is the attacker's, so controls and bidi characters are escaped."""
+    return report.oneline(str(path))
+
+
 def _files(paths: list[Path]) -> list[Path]:
     """The files to analyse. Inside a folder, links are skipped (a link in a samples folder could point
     anywhere on the analyst's machine) and only regular files are read."""
@@ -52,7 +63,7 @@ def _files(paths: list[Path]) -> list[Path]:
         if p.is_dir():
             for f in sorted(p.rglob("*")):
                 if f.is_symlink():
-                    print(f"unmask: {f}: a link, skipped (name the target itself to analyse it)", file=sys.stderr)
+                    print(f"unmask: {_shown(f)}: a link, skipped (name the target itself to analyse it)", file=sys.stderr)
                 elif f.is_file():
                     out.append(f)
         else:
@@ -65,16 +76,16 @@ def _read(path: Path) -> bytes | None:
     try:
         st = path.stat()
         if not stat.S_ISREG(st.st_mode):
-            print(f"unmask: {path}: not a regular file, skipped", file=sys.stderr)
+            print(f"unmask: {_shown(path)}: not a regular file, skipped", file=sys.stderr)
             return None
         if st.st_size > MAX_INPUT:
-            print(f"unmask: {path}: larger than {MAX_INPUT // 2**20} MB, skipped", file=sys.stderr)
+            print(f"unmask: {_shown(path)}: larger than {MAX_INPUT // 2**20} MB, skipped", file=sys.stderr)
             return None
         with open(path, "rb") as f:
             # read what stat promised (+1 to notice growth), never MAX_INPUT: read(n) reserves n bytes up front
             return f.read(st.st_size + 1)[:MAX_INPUT]
     except OSError as e:
-        print(f"unmask: {path}: {e.strerror or e}", file=sys.stderr)
+        print(f"unmask: {_shown(path)}: {report.oneline(str(e.strerror or e))}", file=sys.stderr)
         return None
 
 
@@ -96,6 +107,15 @@ def _console_utf8() -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
+    try:
+        return _main(argv)
+    except Exception:  # noqa: BLE001 - a bug or an output file that cannot be written: Python's traceback, escaped
+        for line in traceback.format_exc().rstrip("\n").split("\n"):   # not splitlines(): it also splits on \x1c, \x85, \u2028
+            print(report.oneline(line), file=sys.stderr)
+        return 2                                  # could not run: 1 would read as a configuration found
+
+
+def _main(argv: list[str] | None) -> int:
     args = build_parser().parse_args(argv)
     _console_utf8()
     color = not args.no_color and sys.stdout.isatty() and "NO_COLOR" not in os.environ
@@ -122,11 +142,11 @@ def main(argv: list[str] | None = None) -> int:
         try:
             root = tracer.trace(data, path.name)
         except Exception as e:  # noqa: BLE001 - report the file and go on with the others
-            print(f"unmask: {path}: internal error {type(e).__name__}: {e}", file=sys.stderr)
+            print(f"unmask: {_shown(path)}: internal error {type(e).__name__}: {report.oneline(str(e))}", file=sys.stderr)
             failed = True
             continue
         for err in tracer.errors:
-            print(f"unmask: {path}: {report.oneline(err)}", file=sys.stderr)
+            print(f"unmask: {_shown(path)}: {report.oneline(err)}", file=sys.stderr)
         elapsed = time.time() - started
         lookup = {}
         if args.lookup:

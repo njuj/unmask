@@ -47,7 +47,7 @@ class Decoded:
     language: str | None = None      # known when the wrapper runs it (iex: PowerShell, eval: JavaScript)
 
 
-# ── helpers ───────────────────────────────────────────────────────────────────
+# helpers
 
 
 class TooBig(Exception):
@@ -217,7 +217,7 @@ def sniff(data: bytes) -> str:
 
 
 
-# ── literal awareness ─────────────────────────────────────────────────────────
+# literal awareness
 # Rewrites and decoders must never act on *part* of a string literal: a nested layer's code often sits
 # inside a literal of the outer layer (say, a [char[]] expression quoted inside a concatenation), and
 # folding it there would break the outer quoting. Matches may sit outside literals or cover whole
@@ -306,7 +306,7 @@ def _outside_single_quotes(text: str, fn) -> tuple[str, int]:
     return "".join(out), total + n
 
 
-# ── PowerShell rewrites ───────────────────────────────────────────────────────
+# PowerShell rewrites
 
 _TICK = re.compile(r"`([A-Za-z])(?=(.?))", re.S)
 
@@ -576,7 +576,7 @@ def ps_index(t):
     return t, n1 + n2
 
 
-# ── JavaScript rewrites ───────────────────────────────────────────────────────
+# JavaScript rewrites
 
 _FROMCHARCODE = re.compile(r"String\.fromCharCode\(\s*(" + NUMS + r")\s*\)")
 
@@ -683,7 +683,7 @@ def js_parens(t):
     return _safe(_JS_PARENS, lambda m: m.group(1), t, _JS_LIT)
 
 
-# ── VBScript rewrites ─────────────────────────────────────────────────────────
+# VBScript rewrites
 
 _VBS_CHR = re.compile(r"\bChrW?\(\s*(&H[0-9a-fA-F]+|\d+)\s*\)", re.I)
 
@@ -723,7 +723,7 @@ def vbs_strings(t):
     return t, n1 + n2 + n3 + n4
 
 
-# ── Batch rewrites ────────────────────────────────────────────────────────────
+# Batch rewrites
 
 _CARET = re.compile(r"\^(?=[\w\-/.:\\])")
 _SET = re.compile(r"(?i)\bset\s+\"?([A-Za-z_][\w]*)=([^\"\r\n&|]*)\"?")
@@ -812,7 +812,7 @@ REWRITES = [
 ]
 
 
-# ── decoders ──────────────────────────────────────────────────────────────────
+# decoders
 
 _ENCODED_CMD = re.compile(
     r"(?i)(?:^|[\s\"'])[-/](?:e|ec|en|enc|enco|encod|encode|encoded|encodedc|encodedco|encodedcom|encodedcomm|"

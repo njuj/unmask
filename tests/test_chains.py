@@ -118,7 +118,7 @@ class CommandLine(unittest.TestCase):
     def test_report_and_exit_codes(self):
         r = self.run_cli(str(BIN / "bait_booster.exe"))
         self.assertEqual(r.returncode, 1, r.stderr)
-        self.assertIn("✖ njRAT 0.7d configuration", r.stdout)
+        self.assertIn("\n njRAT 0.7d configuration", r.stdout)
         self.assertIn("TAKE IT DOWN", r.stdout)
         self.assertIn("No-IP · dynamic DNS", r.stdout)
         with tempfile.TemporaryDirectory() as d:

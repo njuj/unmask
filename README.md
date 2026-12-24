@@ -24,13 +24,13 @@ $ unmask FpsBooster_v2.1.zip
  ① FpsBooster_v2.1.zip  ZIP, 2 file(s)
     └─② FpsBooster.exe  .NET exe, assembly "bait_booster"
        └─③ FpsBooster.Properties.Resources.resources  .NET resources, 2 entries
-          └─④ icon_data  .NET exe  ✖ njRAT 0.7d
+          └─④ icon_data  .NET exe  njRAT 0.7d
                from resource entry icon_data  ·  XOR (12-byte key "kira-unmask!")
     └─⑤ tools/Updater.exe  .NET exe, assembly "bait_booster"
-       └─⑥ overlay (3,116 bytes after the last section)  .NET exe  ✖ XWorm 5.6
+       └─⑥ overlay (3,116 bytes after the last section)  .NET exe  XWorm 5.6
             from overlay  ·  reversed base64  →  gzip
 
- ✖ XWorm 5.6 configuration  ·  stage ⑥, class Stub.Settings
+ XWorm 5.6 configuration  ·  stage ⑥, class Stub.Settings
    confidence: confirmed  (verified cryptographically or by an exact structure that cannot occur by chance)
    evidence  [confirmed] xworm.aes-md5-mutex: 11 of 11 encrypted values decrypt with AES-256-ECB under MD5("q8R2vT6yN4kP1mXw") to valid padding and printable text
    decrypted with AES-256-ECB, key = MD5(mutex "q8R2vT6yN4kP1mXw") as XWorm derives it
@@ -130,8 +130,9 @@ unmask sample.exe --timeout 60             # stop opening new stages after 60 s 
 unmask sample.exe --show-secrets           # print Telegram bot tokens in full (redacted by default)
 ```
 
-Exit codes: `0` no RAT configuration found, `1` configuration found, `2` could not run, or a file could not
-be read and no configuration was found in the others. One unreadable or broken file no longer stops the
+Exit codes: `0` no RAT configuration found, `1` configuration found, `2` could not run (a bad option, no files
+to analyse, or an unexpected error: its traceback, escaped, on stderr), or a file could not be read and no
+configuration was found in the others. One unreadable or broken file no longer stops the
 rest of a batch.
 
 ### Output formats
@@ -191,7 +192,9 @@ Telegram's abuse desk needs) and `<redacted>` for the secret, unless `--show-sec
   is bounded by those caps but not counted in the 1 GB total.
 * **Terminal safety.** Names and values from a sample are printed with control characters and bidi
   overrides escaped (`\x1b`, `\u202e`), so a sample cannot move the cursor, hide a line, rename the
-  terminal or reverse a file name; the same applies to every line of the IOC list.
+  terminal or reverse a file name; the same applies to every line of the IOC list. Escaping goes by Unicode
+  category: every control, format (bidi, zero-width, tag characters), line or paragraph separator, lone
+  surrogate and code point unassigned in the running Python's Unicode; private-use characters are not escaped.
 
 ## Taking it down
 

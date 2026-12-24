@@ -44,9 +44,9 @@ def keep(lines: list[str]) -> list[str]:
     plain = [re.sub(r"\x1b\[[0-9;]*m", "", line) for line in lines]
     out, skip = [], False
     for line, text in zip(lines, plain):
-        if text.startswith(" ✖ njRAT") or text.startswith(" BEHAVIOUR"):
+        if text.startswith((" njRAT", " BEHAVIOUR")):
             skip = True
-        elif text.startswith(" ✖ ") or text.startswith(" TAKE IT DOWN"):
+        elif re.match(r" \S", text):  # the next top-level line ends the block
             skip = False
         if not skip and not text.lstrip().startswith("evidence"):
             out.append(line)
